@@ -56,6 +56,7 @@ class AttitudeControllerNode(Node):
         default_parameters = [
             ('use_rp_pid', True), ('use_yaw_pid', True), ('use_z_pid', True),
             ('use_pos_pid', False),
+            ('reset_state', False),
             # ==================== [NOWE: PARAMETRY ŚLEDZENIA KĄTA YAW I TRAJEKTORII] ====================
             ('use_yaw_angle_pid', False),  # True = zewnętrzna pętla kąta Yaw (target_yaw -> target_yaw_rate)
             ('use_traj_mode', True),       # True = akceptuje setpointy z /drone/trajectory_setpoint
@@ -156,6 +157,24 @@ class AttitudeControllerNode(Node):
 
     def parameters_callback(self, params):
         param_map = {p.name: p.value for p in params}
+
+        # ==================== [NOWE: RESET STANU DYNAMICZNEGO BEZ KASOWANIA NASTAW PID] ====================
+        if param_map.get('reset_state', False):
+            for pid in (self.pid_roll, self.pid_pitch, self.pid_yaw_rate, self.pid_z, self.pid_x, self.pid_y):
+                pid.reset()
+            self.held_z = None
+            self.use_pos_pid = False
+            self.use_yaw_angle_pid = False
+            self.target_vz = 0.0
+            self.target_roll = 0.0
+            self.target_pitch = 0.0
+            self.target_yaw_rate = 0.0
+            self.target_x = 0.0
+            self.target_y = 0.0
+            self.target_z = 0.0
+            self.target_yaw = 0.0
+            self.get_logger().info('RESET STANU -> wyzerowano całki i cele (nastawy PID zachowane).')
+        # ===================================================================================================
 
         # 1. Obsługa trybu pozycji i zatrzaskiwania bieżącego punktu
         if 'use_pos_pid' in param_map:
@@ -275,6 +294,10 @@ class AttitudeControllerNode(Node):
             self.target_roll = 0.0
             self.target_pitch = 0.0
             self.target_yaw_rate = 0.0
+            self.target_x = 0.0
+            self.target_y = 0.0
+            self.target_z = 0.0
+            self.target_yaw = 0.0
 
         if dt <= 0.0 or dt > 0.5:
             for pid in (self.pid_roll, self.pid_pitch, self.pid_yaw_rate, self.pid_z, self.pid_x, self.pid_y):

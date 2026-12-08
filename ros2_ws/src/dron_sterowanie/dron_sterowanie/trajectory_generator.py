@@ -14,11 +14,18 @@ def quaternion_from_yaw(yaw: float):
 
 class TrajectoryGeneratorNode(Node):
     """
-    Generator dużych, płynnych trajektorii 3D z orientacją dziobu wzdłuż wektora prędkości.
+    Generator dynamicznej trajektorii 3D Lissajous (1:2:3) z obsługą kampanii testowej.
+      x(t) = Ax * sin(w * t)
+      y(t) = Ay * sin(2 * w * t)
+      z(t) = Z0 + Az * sin(3 * w * t)
+
+    Subskrybuje:
+      - /drone/trajectory_cmd      (std_msgs/msg/String: "start" | "stop" | JSON)
     Publikuje:
       - /drone/trajectory_setpoint (geometry_msgs/msg/PoseStamped)
       - /drone/trajectory_active   (std_msgs/msg/Bool)
-      - /drone/trajectory_meta     (std_msgs/msg/String - JSON z typem i parametrami trajektorii)
+      - /drone/trajectory_meta     (std_msgs/msg/String)
+      - /drone/trajectory_phase    (std_msgs/msg/String: IDLE | TAKEOFF | TRACKING | DONE)
     """
     def __init__(self):
         super().__init__('trajectory_generator_node')
@@ -26,97 +33,152 @@ class TrajectoryGeneratorNode(Node):
         self.declare_parameters(
             namespace='',
             parameters=[
-                # ==================== [NOWE: DUŻA SKALA TRAJEKTORII I PŁYNNY YAW] ====================
-                ('traj_type', 'figure8'),      # 'figure8' | 'circle' | 'helix'
-                ('radius', 8.0),               # promień / połowa długości trasy [m] (rozpiętość 16 m)
-                ('altitude', 4.0),             # wysokość bazowa lotu [m]
-                ('z_amp', 1.0),                # amplituda wahań wysokości w ósemce [m] (lot 3..5 m)
-                ('helix_climb_rate', 0.10),    # tempo wznoszenia w spirali 'helix' [m/s]
-                ('omega', 0.14),               # prędkość kątowa [rad/s] (~1.6 m/s lotu, max ~23 deg/s obrotu)
-                ('takeoff_sec', 8.0),          # czas na wzniesienie na 4 m i ustabilizowanie dziobu
-                ('duration_sec', 45.0),        # czas trwania lotu (~1 pełna pętla przy omega=0.14)
-                ('rate_hz', 50.0),             # częstotliwość publikacji setpointu [Hz]
-                ('look_ahead_yaw', True),      # True = dziób patrzy wzdłuż wektora prędkości
-                # ===================================================================================
+                # ==================== [NOWE: JEDNA AGRESYWNA TRAJEKTORIA LISSAJOUS 3D 1:2:3] ====================
+                ('radius_x', 10.0),          # połowa długości w osi X [m] -> rozpiętość 20 m
+                ('radius_y', 6.0),           # połowa szerokości w osi Y [m] -> rozpiętość 12 m
+                ('altitude', 5.0),           # wysokość bazowa Z0 [m]
+                ('z_amp', 2.0),              # amplituda w osi Z [m] -> lot w zakresie 3.0..7.0 m
+                ('omega', 0.25),             # prędkość kątowa [rad/s] -> pełna pętla ~25.13 s, Vmax ~4.2 m/s
+                ('takeoff_sec', 6.0),        # czas na dojście do (0, 0, 5.0) i ustawienie dziobu
+                ('duration_sec', 25.2),      # 1 pełne zamknięte okrążenie
+                ('rate_hz', 50.0),           # częstotliwość publikacji setpointu [Hz]
+                ('look_ahead_yaw', True),    # dziób patrzy wzdłuż wektora prędkości poziomej
+                ('auto_start', False),       # False = czeka na "start" z most_ai; True = rusza od razu
+                # ===============================================================================================
             ]
         )
 
-        self.traj_type = str(self.get_parameter('traj_type').value).lower()
-        self.radius = float(self.get_parameter('radius').value)
+        self.radius_x = float(self.get_parameter('radius_x').value)
+        self.radius_y = float(self.get_parameter('radius_y').value)
         self.altitude = float(self.get_parameter('altitude').value)
         self.z_amp = float(self.get_parameter('z_amp').value)
-        self.helix_climb_rate = float(self.get_parameter('helix_climb_rate').value)
         self.omega = float(self.get_parameter('omega').value)
         self.takeoff_sec = float(self.get_parameter('takeoff_sec').value)
         self.duration_sec = float(self.get_parameter('duration_sec').value)
         self.rate_hz = float(self.get_parameter('rate_hz').value)
         self.look_ahead_yaw = bool(self.get_parameter('look_ahead_yaw').value)
+        self.auto_start = bool(self.get_parameter('auto_start').value)
 
         self.setpoint_pub = self.create_publisher(PoseStamped, '/drone/trajectory_setpoint', 10)
         self.active_pub = self.create_publisher(Bool, '/drone/trajectory_active', 10)
-        # ==================== [NOWE: PUBLISHER METADANYCH TRAJEKTORII] ====================
         self.meta_pub = self.create_publisher(String, '/drone/trajectory_meta', 10)
+        # ==================== [NOWE: KOMUNIKACJA Z MOST_AI] ====================
+        self.phase_pub = self.create_publisher(String, '/drone/trajectory_phase', 10)
+        self.cmd_sub = self.create_subscription(String, '/drone/trajectory_cmd', self.cmd_callback, 10)
+        # =======================================================================
+
+        self._rebuild_meta_payload()
+        self.tick_count = 0
+        self.start_time = None
+        self.phase = 'IDLE'
+        self.running = False
+        self.hold_after_done = False
+        self.last_valid_yaw = 0.0
+        self.final_pose = None
+
+        if self.auto_start:
+            self._start_run()
+        else:
+            self.get_logger().info(
+                'Generator Lissajous 3D (1:2:3) w trybie KAMPANII (auto_start=False). '
+                'Oczekiwanie na komendę "start" na /drone/trajectory_cmd...'
+            )
+
+        self.timer = self.create_timer(1.0 / self.rate_hz, self.timer_callback)
+
+    def _rebuild_meta_payload(self):
         self.meta_payload = json.dumps({
-            'traj_type': self.traj_type,
-            'radius_m': self.radius,
+            'traj_type': 'lissajous_3d_123',
+            'radius_m': self.radius_x,          # zgodność z logiem w kpi_evaluator.py
+            'radius_x_m': self.radius_x,
+            'radius_y_m': self.radius_y,
             'altitude_m': self.altitude,
-            'z_amp_m': self.z_amp if self.traj_type == 'figure8' else 0.0,
-            'helix_climb_rate_m_s': self.helix_climb_rate if self.traj_type == 'helix' else 0.0,
+            'z_amp_m': self.z_amp,
             'omega_rad_s': self.omega,
             'planned_duration_sec': self.duration_sec,
             'takeoff_sec': self.takeoff_sec,
             'look_ahead_yaw': self.look_ahead_yaw,
         }, ensure_ascii=False)
-        self.tick_count = 0
-        # ==================================================================================
-
-        self.start_time = None
-        self.phase = 'INIT'
-        self.last_valid_yaw = 0.0
-        self.final_pose = None
-
-        self.timer = self.create_timer(1.0 / self.rate_hz, self.timer_callback)
-        self.get_logger().info(
-            f'Generator trajektorii uruchomiony: typ={self.traj_type}, R={self.radius}m, '
-            f'Z={self.altitude}m, omega={self.omega} rad/s, start={self.takeoff_sec}s, lot={self.duration_sec}s'
-        )
 
     def _publish_meta(self):
-        meta_msg = String()
-        meta_msg.data = self.meta_payload
-        self.meta_pub.publish(meta_msg)
+        msg = String()
+        msg.data = self.meta_payload
+        self.meta_pub.publish(msg)
+
+    def _publish_phase(self):
+        msg = String()
+        msg.data = self.phase
+        self.phase_pub.publish(msg)
+
+    # ==================== [NOWE: OBSŁUGA KOMEND START/STOP Z MOST_AI] ====================
+    def cmd_callback(self, msg: String):
+        raw = msg.data.strip()
+        cmd = raw.lower()
+        overrides = {}
+
+        if raw.startswith('{'):
+            try:
+                parsed = json.loads(raw)
+                cmd = str(parsed.get('cmd', '')).lower()
+                overrides = parsed
+            except json.JSONDecodeError:
+                pass
+
+        if cmd == 'start':
+            if 'radius_x' in overrides:
+                self.radius_x = float(overrides['radius_x'])
+            if 'radius_y' in overrides:
+                self.radius_y = float(overrides['radius_y'])
+            if 'altitude' in overrides:
+                self.altitude = float(overrides['altitude'])
+            if 'z_amp' in overrides:
+                self.z_amp = float(overrides['z_amp'])
+            if 'omega' in overrides:
+                self.omega = float(overrides['omega'])
+            if 'duration_sec' in overrides:
+                self.duration_sec = float(overrides['duration_sec'])
+            if 'takeoff_sec' in overrides:
+                self.takeoff_sec = float(overrides['takeoff_sec'])
+            self._rebuild_meta_payload()
+            self._start_run()
+
+        elif cmd == 'stop':
+            self.running = False
+            self.hold_after_done = False
+            self.start_time = None
+            self.phase = 'IDLE'
+            active_msg = Bool()
+            active_msg.data = False
+            self.active_pub.publish(active_msg)
+            self._publish_phase()
+            self.get_logger().info('Otrzymano STOP -> zatrzymano publikację setpointów (faza IDLE).')
+
+    def _start_run(self):
+        self.start_time = None  # zostanie zatrzaśnięte przy pierwszym ważnym tyknięciu zegara symulacji
+        self.running = True
+        self.hold_after_done = True
+        self.final_pose = None
+        self.phase = 'INIT'
+        self._publish_meta()
+        self.get_logger().info(
+            f'START CYKLU [lissajous_3d_123]: Ax={self.radius_x}m, Ay={self.radius_y}m, '
+            f'Z={self.altitude}±{self.z_amp}m, omega={self.omega} rad/s, '
+            f'start={self.takeoff_sec}s, lot={self.duration_sec}s'
+        )
+    # =====================================================================================
 
     def _evaluate_trajectory(self, t: float):
         """
         Zwraca (x, y, z, yaw) dla czasu trajektorii t >= 0.
-        Wszystkie trajektorie startują z (0, 0, altitude), co eliminuje skok poziomy po starcie.
+        Startuje i kończy dokładnie w (0, 0, altitude), z płynną ewolucją w X, Y i Z.
         """
         w = self.omega
-        R = self.radius
+        x = self.radius_x * math.sin(w * t)
+        y = self.radius_y * math.sin(2.0 * w * t)
+        z = self.altitude + self.z_amp * math.sin(3.0 * w * t)
 
-        if self.traj_type == 'circle':
-            # Duży okrąg styczny do (0, 0) o środku w (-R, 0)
-            x = R * (math.cos(w * t) - 1.0)
-            y = R * math.sin(w * t)
-            z = self.altitude
-            vx = -R * w * math.sin(w * t)
-            vy = R * w * math.cos(w * t)
-
-        elif self.traj_type == 'figure8':
-            # 'figure8' (duża ósemka Lissajous z falą w osi Z)
-            x = R * math.sin(w * t)
-            y = 0.5 * R * math.sin(2.0 * w * t)
-            z = self.altitude + self.z_amp * math.sin(w * t)
-            vx = R * w * math.cos(w * t)
-            vy = R * w * math.cos(2.0 * w * t)
-
-        else:
-            # Duża spirala wznosząca
-            x = R * (math.cos(w * t) - 1.0)
-            y = R * math.sin(w * t)
-            z = self.altitude + self.helix_climb_rate * t
-            vx = -R * w * math.sin(w * t)
-            vy = R * w * math.cos(w * t)
+        vx = self.radius_x * w * math.cos(w * t)
+        vy = 2.0 * self.radius_y * w * math.cos(2.0 * w * t)
 
         if self.look_ahead_yaw and math.hypot(vx, vy) > 0.05:
             yaw = math.atan2(vy, vx)
@@ -128,54 +190,67 @@ class TrajectoryGeneratorNode(Node):
 
     def timer_callback(self):
         now = self.get_clock().now()
+        # Ochrona dla use_sim_time=True zanim pojawi się pierwsza wiadomość /clock
+        if now.nanoseconds == 0:
+            return
+
+        self.tick_count += 1
+        if self.tick_count % 25 == 0:
+            self._publish_phase()
+            if self.running:
+                self._publish_meta()
+
+        if not self.running and not self.hold_after_done:
+            return
+
         if self.start_time is None:
             self.start_time = now
 
         elapsed = (now - self.start_time).nanoseconds / 1e9
         if elapsed < 0.0:
-            self.start_time = now
-            elapsed = 0.0
-            self.phase = 'INIT'
-            self.final_pose = None
+            self.get_logger().warn('Wykryto restart zegara Gazebo -> przejście generatora w IDLE.')
+            self.running = False
+            self.hold_after_done = False
+            self.start_time = None
+            self.phase = 'IDLE'
+            active_msg = Bool()
+            active_msg.data = False
+            self.active_pub.publish(active_msg)
+            self._publish_phase()
+            return
 
         active_msg = Bool()
 
-        # FAZA 1: Wznoszenie i stabilizacja w punkcie startowym (t = 0)
         if elapsed < self.takeoff_sec:
             if self.phase != 'TAKEOFF':
                 self.phase = 'TAKEOFF'
                 self._publish_meta()
-                self.get_logger().info(
-                    f'FAZA 1/3 [TAKEOFF]: ustawianie drona w punkcie startowym ({self.takeoff_sec:.1f}s)...'
-                )
+                self._publish_phase()
+                self.get_logger().info(f'FAZA 1/3 [TAKEOFF]: powrót do (0, 0, {self.altitude}m) ({self.takeoff_sec:.1f}s)...')
             x, y, z, yaw = self._evaluate_trajectory(0.0)
             active_msg.data = False
 
-        # FAZA 2: Aktywne śledzenie trajektorii (pomiar KPI włączony)
         elif elapsed < self.takeoff_sec + self.duration_sec:
             if self.phase != 'TRACKING':
                 self.phase = 'TRACKING'
                 self._publish_meta()
-                self.get_logger().info(f'FAZA 2/3 [TRACKING]: start trajektorii "{self.traj_type}" i pomiaru KPI!')
+                self._publish_phase()
+                self.get_logger().info('FAZA 2/3 [TRACKING]: start agresywnej trajektorii Lissajous 3D (1:2:3)!')
             t_traj = elapsed - self.takeoff_sec
             x, y, z, yaw = self._evaluate_trajectory(t_traj)
             self.final_pose = (x, y, z, yaw)
             active_msg.data = True
 
-        # FAZA 3: Zakończenie lotu i zawis końcowy
         else:
             if self.phase != 'DONE':
                 self.phase = 'DONE'
-                self.get_logger().info('FAZA 3/3 [DONE]: trajektoria ukończona, utrzymywanie punktu końcowego.')
+                self.running = False
+                self._publish_phase()
+                self.get_logger().info('FAZA 3/3 [DONE]: pętla ukończona, zawis w oczekiwaniu na kolejny cykl.')
             if self.final_pose is None:
                 self.final_pose = self._evaluate_trajectory(self.duration_sec)
             x, y, z, yaw = self.final_pose
             active_msg.data = False
-
-        # Okresowe odświeżanie metadanych (2 Hz), aby KPI zawsze je odebrał niezależnie od kolejności startu
-        self.tick_count += 1
-        if self.tick_count % 25 == 0:
-            self._publish_meta()
 
         pose_msg = PoseStamped()
         pose_msg.header.stamp = now.to_msg()

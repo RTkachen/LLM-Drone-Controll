@@ -35,7 +35,7 @@ class KpiEvaluatorNode(Node):
                 ('sat_threshold', 795.0),        # próg uznania saturacji silnika [rad/s]
                 ('crash_tilt_rad', 1.05),        # przechył > 60 deg uznawany za rozbicie [rad]
                 # ==================== [NOWE: WIĘKSZY LIMIT ODLOTU + DEDYKOWANY KATALOG] ====================
-                ('crash_dist_m', 5.0),           # dopasowane do dużych trajektorii (R=8 m)
+                ('crash_dist_m', 7.0),           # dopasowane do dużych trajektorii (R=8 m)
                 ('output_dir', 'kpi_reports'),   # katalog zapisu raportów względem CWD
                 # ===========================================================================================
             ]

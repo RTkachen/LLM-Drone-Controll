@@ -38,7 +38,8 @@ def generate_launch_description():
             # Mostkowanie komend prędkości silników (ROS2 <-> Gazebo)
             '/X3/gazebo/command/motor_speed@actuator_msgs/msg/Actuators@gz.msgs.Actuators',
             # Mostkowanie odometrii drona, czyli pozycji, orientacji i prędkości (Gazebo <-> ROS2)
-            '/model/X3/odometry@nav_msgs/msg/Odometry@gz.msgs.Odometry'
+            '/model/X3/odometry@nav_msgs/msg/Odometry@gz.msgs.Odometry',
+            '/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock',
         ],
         output='screen' # Wypisywanie logów mostka bezpośrednio w terminalu
     )
