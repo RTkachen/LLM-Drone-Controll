@@ -5,6 +5,8 @@ regulator_node:
     use_yaw_pid: true
     use_z_pid: true
     use_pos_pid: false
+    use_yaw_angle_pid: false
+    use_traj_mode: true
 
     # Ciąg bazowy zawisu [rad/s]
     base_throttle: 660.4
@@ -14,6 +16,10 @@ regulator_node:
     target_pitch: 0.0      # Pochylenie przód (+)/tył (-) [rad]
     target_yaw_rate: 0.0   # Prędkość obrotu wokół osi Z [rad/s]
     target_vz: 0.0         # Prędkość wznoszenia (+)/opadania (-) [m/s] (0.0 = utrzymuj obecną wysokość)
+
+    target_yaw: 0.0
+    kp_yaw_angle: 2.0
+    max_yaw_rate: 1.5
 
     target_x: 0.0
     target_y: 0.0

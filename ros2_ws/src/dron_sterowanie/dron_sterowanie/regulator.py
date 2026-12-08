@@ -5,16 +5,27 @@ from rclpy.node import Node
 from rcl_interfaces.msg import SetParametersResult
 from nav_msgs.msg import Odometry
 from actuator_msgs.msg import Actuators
+# ==================== [NOWE: IMPORT WIADOMOŚCI POSE] ====================
+from geometry_msgs.msg import PoseStamped
+# ========================================================================
 
 from dron_sterowanie.pid import PID
 from dron_sterowanie.math_utils import euler_from_quaternion
 
 
+# ==================== [NOWE: ZAWIJANIE KĄTA DO (-pi, pi]] ====================
+def wrap_to_pi(angle: float) -> float:
+    """Sprowadza różnicę kątów do przedziału (-pi, pi], aby dron zawsze obracał się krótszą drogą."""
+    return math.atan2(math.sin(angle), math.cos(angle))
+# =============================================================================
+
+
 class AttitudeControllerNode(Node):
     """
     Kaskadowy sterownik drona X3:
-    - Pętla nadrzędna (X, Y, Z) w układzie świata + transformacja przez kąt Yaw na zadane kąty Pitch/Roll.
+    - Pętla nadrzędna (X, Y, Z, Yaw) w układzie świata + transformacja przez kąt Yaw na zadane Pitch/Roll.
     - Pętla podrzędna (Roll, Pitch, Yaw Rate) + Mikser X z desaturacją (priorytet orientacji).
+    - Obsługa dynamicznego setpointu trajektorii na topicu /drone/trajectory_setpoint (PoseStamped).
     """
     def __init__(self):
         super().__init__('regulator_node')
@@ -23,10 +34,13 @@ class AttitudeControllerNode(Node):
         self.min_motor_speed = 0.0
         self.max_tilt = 0.35  # ok. 20 stopni
 
-        # Bieżąca pozycja drona z odometrii oraz zatrzaskiwany pułap
+        # Bieżący stan drona z odometrii oraz zatrzaskiwany pułap
         self.current_x = None
         self.current_y = None
         self.current_z = None
+        # ==================== [NOWE: BIEŻĄCY KĄT YAW] ====================
+        self.current_yaw = 0.0
+        # =================================================================
         self.held_z = None
 
         # Pętla podrzędna (orientacja) oraz wysokość Z
@@ -42,6 +56,13 @@ class AttitudeControllerNode(Node):
         default_parameters = [
             ('use_rp_pid', True), ('use_yaw_pid', True), ('use_z_pid', True),
             ('use_pos_pid', False),
+            # ==================== [NOWE: PARAMETRY ŚLEDZENIA KĄTA YAW I TRAJEKTORII] ====================
+            ('use_yaw_angle_pid', False),  # True = zewnętrzna pętla kąta Yaw (target_yaw -> target_yaw_rate)
+            ('use_traj_mode', True),       # True = akceptuje setpointy z /drone/trajectory_setpoint
+            ('target_yaw', 0.0),           # docelowy kąt kursu [rad]
+            ('kp_yaw_angle', 2.0),         # wzmocnienie P zewnętrznej pętli kąta Yaw
+            ('max_yaw_rate', 1.5),         # limit zadawanej prędkości obrotu [rad/s]
+            # ============================================================================================
             ('base_throttle', 660.4),
             ('target_roll', 0.0), ('target_pitch', 0.0), ('target_yaw_rate', 0.0), ('target_vz', 0.0),
             ('target_x', 0.0), ('target_y', 0.0), ('target_z', 0.0),
@@ -58,15 +79,28 @@ class AttitudeControllerNode(Node):
         self.last_time = None
 
         self.odom_sub = self.create_subscription(Odometry, '/model/X3/odometry', self.odom_callback, 10)
+        # ==================== [NOWE: SUBSKRYPCJA SETPOINTU TRAJEKTORII (POSE)] ====================
+        self.traj_sub = self.create_subscription(
+            PoseStamped, '/drone/trajectory_setpoint', self.trajectory_callback, 10
+        )
+        # ==========================================================================================
         self.motor_pub = self.create_publisher(Actuators, '/X3/command/motor_speed', 10)
 
-        self.get_logger().info('Kaskadowy sterownik drona (Attitude + Position + Desaturacja) uruchomiony!')
+        self.get_logger().info('Kaskadowy sterownik drona (Attitude + Position + Yaw Angle + Trajektoria) uruchomiony!')
 
     def _read_initial_parameters(self):
         self.use_rp_pid = bool(self.get_parameter('use_rp_pid').value)
         self.use_yaw_pid = bool(self.get_parameter('use_yaw_pid').value)
         self.use_z_pid = bool(self.get_parameter('use_z_pid').value)
         self.use_pos_pid = bool(self.get_parameter('use_pos_pid').value)
+
+        # ==================== [NOWE: ODCZYT PARAMETRÓW KĄTA YAW I TRAJEKTORII] ====================
+        self.use_yaw_angle_pid = bool(self.get_parameter('use_yaw_angle_pid').value)
+        self.use_traj_mode = bool(self.get_parameter('use_traj_mode').value)
+        self.target_yaw = float(self.get_parameter('target_yaw').value)
+        self.kp_yaw_angle = float(self.get_parameter('kp_yaw_angle').value)
+        self.max_yaw_rate = float(self.get_parameter('max_yaw_rate').value)
+        # ==========================================================================================
 
         self.base_throttle = float(self.get_parameter('base_throttle').value)
         self.target_roll = float(self.get_parameter('target_roll').value)
@@ -93,6 +127,32 @@ class AttitudeControllerNode(Node):
         self.pid_x.kp = self.pid_y.kp = float(self.get_parameter('kp_xy').value)
         self.pid_x.ki = self.pid_y.ki = float(self.get_parameter('ki_xy').value)
         self.pid_x.kd = self.pid_y.kd = float(self.get_parameter('kd_xy').value)
+
+    # ==================== [NOWE: CALLBACK SETPOINTU TRAJEKTORII] ====================
+    def trajectory_callback(self, msg: PoseStamped):
+        """Odbiera bieżący punkt zadany P_zad(t) = [X(t), Y(t), Z(t), Yaw(t)] z generatora trajektorii."""
+        if not self.use_traj_mode:
+            return
+
+        # Przy pierwszym przejściu w tryb pozycyjny czyścimy pamięć PID XY, żeby uniknąć szarpnięcia D
+        if not self.use_pos_pid:
+            self.pid_x.reset()
+            self.pid_y.reset()
+            self.get_logger().info('Odebrano setpoint trajektorii -> automatyczne włączenie POSITION + YAW ANGLE.')
+
+        self.use_pos_pid = True
+        self.use_yaw_angle_pid = True
+
+        self.target_x = float(msg.pose.position.x)
+        self.target_y = float(msg.pose.position.y)
+        self.target_z = float(msg.pose.position.z)
+        self.held_z = max(0.05, self.target_z)
+        self.target_vz = 0.0
+
+        q = msg.pose.orientation
+        _, _, yaw_d = euler_from_quaternion(q.x, q.y, q.z, q.w)
+        self.target_yaw = float(yaw_d)
+    # ================================================================================
 
     def parameters_callback(self, params):
         param_map = {p.name: p.value for p in params}
@@ -124,10 +184,18 @@ class AttitudeControllerNode(Node):
                 self.get_logger().info('Wyłączono tryb POSITION (powrót do trybu prędkościowego).')
             self.use_pos_pid = new_pos_mode
 
+        # ==================== [NOWE: OBSŁUGA PRZEŁĄCZNIKA PĘTLI KĄTA YAW] ====================
+        if 'use_yaw_angle_pid' in param_map:
+            new_yaw_angle_mode = bool(param_map['use_yaw_angle_pid'])
+            if new_yaw_angle_mode and not self.use_yaw_angle_pid and 'target_yaw' not in param_map:
+                self.target_yaw = self.current_yaw
+            self.use_yaw_angle_pid = new_yaw_angle_mode
+        # =====================================================================================
+
         # 2. Obsługa pozostałych parametrów
         for p in params:
             name, val = p.name, p.value
-            if name == 'use_pos_pid':
+            if name in ('use_pos_pid', 'use_yaw_angle_pid'):
                 continue
             elif name == 'use_rp_pid':
                 self.use_rp_pid = bool(val)
@@ -137,6 +205,16 @@ class AttitudeControllerNode(Node):
                 self.use_z_pid = bool(val)
                 if self.use_z_pid and self.current_z is not None:
                     self.held_z = self.current_z
+            # ==================== [NOWE: PARAMETRY YAW ANGLE I TRAJEKTORII] ====================
+            elif name == 'use_traj_mode':
+                self.use_traj_mode = bool(val)
+            elif name == 'target_yaw':
+                self.target_yaw = float(val)
+            elif name == 'kp_yaw_angle':
+                self.kp_yaw_angle = float(val)
+            elif name == 'max_yaw_rate':
+                self.max_yaw_rate = float(val)
+            # ===================================================================================
             elif name == 'base_throttle':
                 self.base_throttle = float(val)
 
@@ -190,6 +268,9 @@ class AttitudeControllerNode(Node):
             self.get_logger().warn('Wykryto restart symulacji Gazebo! Czyszczenie pamięci regulatora.')
             self.held_z = None
             self.use_pos_pid = False
+            # ==================== [NOWE: RESET PĘTLI KĄTA YAW PO RESTARCIE GAZEBO] ====================
+            self.use_yaw_angle_pid = False
+            # ==========================================================================================
             self.target_vz = 0.0
             self.target_roll = 0.0
             self.target_pitch = 0.0
@@ -209,6 +290,9 @@ class AttitudeControllerNode(Node):
 
         q = msg.pose.pose.orientation
         roll, pitch, yaw = euler_from_quaternion(q.x, q.y, q.z, q.w)
+        # ==================== [NOWE: ZAPIS BIEŻĄCEGO YAW] ====================
+        self.current_yaw = yaw
+        # =====================================================================
         current_yaw_rate = msg.twist.twist.angular.z
 
         # ------------------- 1. STEROWANIE WYSOKOŚCIĄ Z -------------------
@@ -233,19 +317,16 @@ class AttitudeControllerNode(Node):
         # ------------------- 2. PĘTLA NADRZĘDNA POZYCJI XY (KASKADA) -------------------
         if self.use_pos_pid and u_z > 0.0:
             if pos.z > 0.35:
-                # 1. Uchyb i PID w układzie świata
                 e_x_world = self.target_x - pos.x
                 e_y_world = self.target_y - pos.y
                 u_x = self.pid_x.compute(e_x_world, dt)
                 u_y = self.pid_y.compute(e_y_world, dt)
 
-                # 2. Transformacja do układu lokalnego drona (obrót o Yaw + znak Roll)
                 cos_y = math.cos(yaw)
                 sin_y = math.sin(yaw)
                 raw_pitch = u_x * cos_y + u_y * sin_y
                 raw_roll = u_x * sin_y - u_y * cos_y
 
-                # 3. Limit końcowych kątów zadanych po obrocie [rad]
                 eff_target_pitch = max(-self.max_tilt, min(self.max_tilt, raw_pitch))
                 eff_target_roll = max(-self.max_tilt, min(self.max_tilt, raw_roll))
             else:
@@ -268,12 +349,26 @@ class AttitudeControllerNode(Node):
             self.pid_pitch.reset()
             u_phi = u_theta = 0.0
 
-        # ------------------- 4. STEROWANIE YAW RATE -------------------
+        # ==================== [NOWE: KASKADA YAW (KĄT -> PRĘDKOŚĆ KĄTOWA)] ====================
+        # ------------------- 4. STEROWANIE YAW (KĄT + PRĘDKOŚĆ KĄTOWA) -------------------
         if self.use_yaw_pid and u_z > 0.0:
-            u_psi = self.pid_yaw_rate.compute(self.target_yaw_rate - current_yaw_rate, dt)
+            if self.use_yaw_angle_pid:
+                if pos.z > 0.35:
+                    e_yaw = wrap_to_pi(self.target_yaw - yaw)
+                    eff_target_yaw_rate = max(
+                        -self.max_yaw_rate, min(self.max_yaw_rate, self.kp_yaw_angle * e_yaw)
+                    )
+                else:
+                    # Na ziemi nie obracamy drona na płozach
+                    eff_target_yaw_rate = 0.0
+            else:
+                eff_target_yaw_rate = self.target_yaw_rate
+
+            u_psi = self.pid_yaw_rate.compute(eff_target_yaw_rate - current_yaw_rate, dt)
         else:
             self.pid_yaw_rate.reset()
             u_psi = 0.0
+        # ======================================================================================
 
         # ------------------- 5. MIKSER X + DESATURACJA (PRIORYTET ORIENTACJI) -------------------
         if u_z <= 0.0:
@@ -285,8 +380,6 @@ class AttitudeControllerNode(Node):
                 u_z + u_phi - u_theta + u_psi,
                 u_z - u_phi + u_theta + u_psi,
             ]
-            # Jeśli silniki wychodzą poza [0, 800], przesuwamy ciąg wspólny u_z,
-            # zachowując w 100% różnicowe momenty Roll, Pitch i Yaw
             max_w = max(raw_speeds)
             min_w = min(raw_speeds)
             if max_w > self.max_motor_speed:

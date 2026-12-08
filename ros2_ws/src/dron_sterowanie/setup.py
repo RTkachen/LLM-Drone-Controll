@@ -30,6 +30,8 @@ setup(
     entry_points={
         'console_scripts': [
             'regulator = dron_sterowanie.regulator:main',
+            'trajectory_generator = dron_sterowanie.trajectory_generator:main',
+            'kpi_evaluator = dron_sterowanie.kpi_evaluator:main',
         ],
     },
 )
