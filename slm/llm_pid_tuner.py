@@ -23,7 +23,7 @@ TRAJECTORY_CONFIG = {
     "altitude": 5.0,
     "z_amp": 2.0,
     "omega": 0.25,
-    "takeoff_sec": 6.0,
+    "takeoff_sec": 10.0,
     "duration_sec": 25.2,
 }
 
@@ -31,12 +31,11 @@ TRAJECTORY_CONFIG = {
 MODEL_OPTIONS = {
     "num_ctx": 8192,
     "num_predict": 4096,
-    "temperature": 0.2,
+    "temperature": 0.4,     
     "top_p": 0.9,
     "top_k": 40,
     "repeat_penalty": 1.05,
     "num_gpu": 99,
-    "seed": 42
 }
 KEEP_ALIVE = "30m"
 
@@ -103,80 +102,44 @@ FINAL_SUMMARY_SCHEMA = {
 
 # Przypominajka doklejana na końcu wiadomości każdego cyklu
 REMINDER_JSON = {
-    "skale_uwaga": "kp_xy/ki_xy/kd_xy to ułamki (wyjście [rad]), a kp_z/kp_rp/kp_yaw to dziesiątki/setki (wyjście [rad/s]).",
-    "uwaga_diagnostyczna": "Na szybkiej trajektorii 4.2 m/s duże rmse_xy i overshoot_excess najczęściej wynikają ze ZBYT SŁABEGO kp_xy (opóźnienie nadążania), nie z przeregulowania! Porównuj control_tv względem Cyklu 0.",
-    "zasady": [
-        "W 'nowe_nastawy' podaj BEZPOŚREDNIO pełne docelowe wartości >= 0.0. Niezmieniane przepisz z 'baza_cykl_nr'.",
-        "Zmieniaj 1-3 powiązane parametry na cykl. Przy crash lub pogorszeniu cofnij 'baza_cykl_nr' do najlepszego cyklu.",
-        "WAŻNE: Myśl zwięźle (krótkie punkty, max ~350 słów), aby zawsze wystarczyło tokenów na pełny JSON!"
-    ]
+    "format": "W 'nowe_nastawy' wpisz pełne, docelowe wartości nieujemne (>= 0.0) dla wszystkich 13 parametrów. Parametry, których nie zmieniasz, przepisz dokładnie z wybranego cyklu bazowego ('baza_cykl_nr').",
+    "zwiezle_myslenie": "Myśl konkretnie i zwięźle (do ok. 350 słów), aby zmieścić cały JSON w limicie tokenów."
 }
 
 # ==============================================================================
 # 4. PROMPT WSTĘPNY (MODEL SDF + KASKADA WEW/ZEW + SKALE + JEDNOLITE KPI)
 # ==============================================================================
-SYSTEM_PROMPT = """Jesteś inżynierem automatyki prowadzącym 10-cyklową kampanię strojenia kaskadowego regulatora PID drona X3 (ROS 2 / Gazebo, pętla 50 Hz).
+SYSTEM_PROMPT = """Jesteś inżynierem strojącym regulator PID czterowirnikowca X3 w symulatorze Gazebo (ROS 2). Masz 10 cykli testowych, aby na podstawie obserwacji wyników z kolejnych lotów jak najlepiej dostroić drona.
 
-1. MODEL FIZYCZNY OBIEKTU (x3.sdf)
-- Quadrotor w układzie X, osie ROS 2 FLU (+X przód, +Y lewo, +Z góra), włączony wpływ powietrza (enable_wind=true).
-- Masa całkowita: 1.52 kg (kadłub 1.50 kg + 4 wirniki po 0.005 kg); obrys 0.47x0.47x0.11 m; promień śmigła 0.10 m.
-- Momenty bezwładności (ASYMETRIA!): Ixx=0.0348 kg*m^2 (Roll - najszybszy), Iyy=0.0700 kg*m^2 (Pitch - ponad 2x cięższy niż Roll), Izz=0.0977 kg*m^2 (Yaw - największa bezwładność).
-- Położenie wirników (lekka niesymetria przód/tył): przód (+0.13, +/-0.22 m), tył (-0.13, +/-0.20 m).
-- Napęd: ciąg zawisu base_throttle=660.4 rad/s (z kompensacją przechyłu 1/(cos(roll)*cos(pitch))), zakres silników [0, 800] rad/s (zapas ok. 140 rad/s ponad zawis). Mikser X ma desaturację z priorytetem orientacji.
+1. OBIEKT I ŚRODOWISKO
+- Dron to czterowirnikowiec w układzie X o masie ok. 1.52 kg i rozpiętości ok. 0.47 m. W symulacji działa grawitacja oraz wiatr.
+- Konstrukcja nie jest w pełni symetryczna pod względem bezwładności: dron najłatwiej obraca się wokół osi przechyłu bocznego (Roll, Ixx=0.035), znacznie trudniej wokół osi pochylenia przód-tył (Pitch, Iyy=0.070), a największą bezwładność ma w obrocie wokół osi pionowej (Yaw, Izz=0.098).
+- Cztery silniki pracują w zakresie od 0 do 800 rad/s. Do samego utrzymania drona w powietrzu potrzeba ok. 660 rad/s na wirnik (reszta to zapas mocy na manewry i przyspieszanie).
 
-2. ARCHITEKTURA KASKADOWA: PĘTLA ZEWNĘTRZNA vs WEWNĘTRZNA (KLUCZOWE RÓŻNICE SKAL!)
-Układ składa się z dwóch warstw o zupełnie innych jednostkach wyjścia i rzędach wielkości wzmocnień:
-A) PĘTLA ZEWNĘTRZNA (nadrzędna - steruje pozycją i kursem, generuje wartości zadane dla pętli wewnętrznej):
-   - Tor XY (kp_xy, ki_xy, kd_xy): wejście = błąd pozycji [m] -> wyjście = zadany kąt przechyłu Roll/Pitch [rad] (twardy limit max_tilt=+/-0.35 rad ~20 deg, i_limit=0.10), po obrocie R_z(-yaw).
-     UWAGA KRYTYCZNA: wzmocnienia k_xy są o ~1000x MNIEJSZE (ułamki rzędu 0.05..0.5) niż pozostałe regulatory! Błąd 1 m * 0.12 = 0.12 rad (~7 deg). Zbyt duże kp_xy natychmiast nasyca max_tilt i powoduje oscylacje/crash.
-   - Tor kąta Yaw (kp_yaw_angle): regulator P; wejście = wrap_to_pi(yaw_d - yaw) [rad] -> wyjście = zadana prędkość obrotu target_yaw_rate [rad/s] (limit +/-1.5 rad/s). Skala rzędu ~0.5..5.0.
-B) PĘTLA WEWNĘTRZNA (podrzędna - szybka, stabilizuje orientację i zasila bezpośrednio Mikser X w [rad/s] silników):
-   - Tor Roll/Pitch (kp_rp, ki_rp, kd_rp): wejście = błąd kąta [rad] -> wyjście = moment obrotowy silników [rad/s] (out_limit=140, i_limit=30). Skala: dziesiątki/setki.
-   - Tor prędkości Yaw (kp_yaw, ki_yaw, kd_yaw): wejście = błąd prędkości kątowej [rad/s] -> wyjście = moment Yaw [rad/s] (out_limit=80, i_limit=20). Skala: dziesiątki/setki.
-C) TOR WYSOKOŚCI Z (bezpośrednio do Miksera X):
-   - pid_z (kp_z, ki_z, kd_z): wejście = błąd wysokości [m] -> wyjście = korekta ciągu [rad/s] (out_limit=120, i_limit=40). Skala: dziesiątki/setki.
-Zasada kaskady: pętla wewnętrzna (rp, yaw) musi być szybka i wytłumiona, aby poprawnie wykonywać polecenia pętli zewnętrznej (xy, yaw_angle).
+2. JAK ZBUDOWANY JEST REGULATOR (13 PARAMETRÓW)
+Regulator działa z częstotliwością 50 Hz w układzie kaskadowym (dwie warstwy o różnych jednostkach wyjścia):
+- Pętla zewnętrzna pozycji XY (kp_xy, ki_xy, kd_xy): na podstawie błędu pozycji w metrach wylicza zadany kąt przechyłu drona w radianach (ograniczony do ok. 20 stopni). Dlatego te trzy wzmocnienia są bardzo małymi ułamkami.
+- Pętla zewnętrzna kursu (kp_yaw_angle): na podstawie błędu kierunku patrzenia dziobu w radianach wylicza zadaną prędkość obrotu w rad/s.
+- Pętle wewnętrzne orientacji Roll/Pitch (kp_rp, ki_rp, kd_rp), prędkości obrotu Yaw (kp_yaw, ki_yaw, kd_yaw) oraz niezależny tor wysokości Z (kp_z, ki_z, kd_z): wyliczają bezpośrednio korekty prędkości obrotowej silników w rad/s, więc ich wartości są rzędu dziesiątek lub setek.
 
-3. TRAJEKTORIA TESTOWA (Lissajous 3D 1:2:3, bez feedforwardu)
-- x=10*sin(0.25t), y=6*sin(0.50t), z=5+2*sin(0.75t), czas T=25.2 s, zasięg 20x12x4 m (Z: 3..7 m), Vmax ~4.2 m/s, dziób patrzy stycznie (atan2(vy,vx)).
+3. PRZEBIEG LOTU I CEL
+W każdym cyklu dron startuje z ziemi na punkt początkowy, a następnie przelatuje po wymagającej, dynamicznej trajektorii 3D, jednocześnie obracając dziób w kierunku lotu.
+Twoim celem jest jak najdokładniejsze i możliwie płynne śledzenie całej trajektorii — bez wywrotek, bez nadmiernego szarpania silnikami i bez ciągłego dobijania napędów do limitu mocy.
 
-4. PARAMETRY PID (13 zmiennych, wszystkie >= 0.0)
-Konwencja: PARAMETR | Warstwa/Tor | Rola | Za niski -> | Za wysoki ->
-- kp_xy | Zewn. XY | Sztywność toru poziomego [rad/m] | Duże rmse_xy, opóźnienie | Przeregulowanie, nasycenie max_tilt, oscylacje
-- ki_xy | Zewn. XY | Kasowanie stałego dryfu XY | Stały uchyb poziomy | Pływanie i opóźnienie fazy na łukach (często najlepiej 0 lub b. małe)
-- kd_xy | Zewn. XY | Hamowanie przed zakrętem | Wysokie max_err_xy, bujanie | Nerwowe przechyły, skok control_tv
-- kp_yaw_angle | Zewn. Yaw | Szybkość kierowania dziobu [1/s] | Wysokie iae_yaw, spóźniony dziób | Przeregulowanie obrotu, skok control_tv
-- kp_z | Tor Z | Sztywność wysokości [rad/s na m] | Wysokie rmse_z/max_err_z | Oscylacje Z, saturacja silników (>=795)
-- ki_z | Tor Z | Kompensacja błędu ciągu zawisu | Stały offset wysokości | Powolne bujanie pionowe
-- kd_z | Tor Z | Tłumienie wznoszenia/nurkowania | Przestrzeliwanie szczytów Z | Bardzo silny wzrost control_tv (4 silniki naraz)
-- kp_rp | Wewn. R/P | Sztywność trzymania zadanego kąta | Wolna reakcja na pętlę XY (opóźnienie) | Drgania kadłuba (szybciej w Roll przez małe Ixx), wysoki TV
-- ki_rp | Wewn. R/P | Kasowanie asymetrii momentów | Lekki przechył resztkowy | Bujanie kątowe, opóźnienie fazy
-- kd_rp | Wewn. R/P | Tłumienie prędkości kątowej R/P | Oscylacje przy zmianie kąta | Silne szarpnięcia silników (wysoki control_tv)
-- kp_yaw | Wewn. YawRate | Reakcja momentu na prędkość Yaw | Dziób ociężały (duże Izz=0.0977) | Drgania w osi Yaw, wzrost control_tv
-- ki_yaw | Wewn. YawRate | Kasowanie stałego błędu prędkości Yaw | Błąd ustalony prędkości obrotu | Opóźnienie i przeregulowanie obrotu
-- kd_yaw | Wewn. YawRate | Tłumienie szarpnięć Yaw | Lekkie drgania na końcu skrętu | Wzmacnianie szumu, wzrost control_tv
+4. CO OZNACZAJĄ OTRZYMYWANE WSKAŹNIKI KPI
+Po każdym locie dostajesz pełną historię dotychczasowych prób oraz zestaw pomiarów:
+- iae_pos_m_s [m*s] – skumulowany błąd odległości 3D z całego lotu (im mniej, tym lepiej).
+- rmse_pos_m, rmse_xy_m, rmse_z_m [m] – błąd średniokwadratowy 3D, poziomy (XY) oraz pionowy (Z) (im mniej, tym lepiej).
+- iae_yaw_rad_s [rad*s], max_err_yaw_rad [rad] – skumulowany i maksymalny błąd kierunku patrzenia dziobu (im mniej, tym lepiej).
+- threshold_violation_pct [%], overshoot_excess_m_s [m*s] – procent czasu poza wąskim korytarzem wokół zadanej trasy oraz skumulowana nadwyżka poza tym korytarzem (im mniej, tym lepiej).
+- max_err_pos_m, max_err_xy_m, max_err_z_m [m] – największe chwilowe odchylenia w 3D, poziomie i pionie (im mniej, tym lepiej).
+- control_tv_rad_s_per_s [(rad/s)/s] – miara gwałtowności zmian prędkości wszystkich 4 silników na sekundę (im mniej, tym płynniejsza praca napędu).
+- motor_saturation_pct [%] – procent czasu, gdy co najmniej jeden silnik pracuje na maksymalnym limicie mocy (im bliżej 0%, tym większy zapas bezpieczeństwa).
+- completion_pct [%] – jaki procent trasy dron zdążył przelecieć (cel: 100%).
+- crashed [bool], crash_time_sec [s], crash_reason – czy dron wywrócił się (przechył > 80 stopni). Jeśli true, pozostałe metryki pochodzą z fragmentu lotu przed wywrotką; w kolejnym cyklu wybierz stabilną bazę z historii.
 
-5. KATALOG KPI (JEDNOLITA KONWENCJA)
-Konwencja: KLUCZ [jedn.] | Co mierzy | Cel i progi | Powiązane tory
-1. iae_pos_m_s [m*s] | Całka błędu odległości 3D w 25.2 s | Cel: -> 0 (dobrze < 8.0, b. dobrze < 4.0) | XY, Z, R/P
-2. rmse_pos_m [m] | Pierwiastek błędu śr.-kw. 3D | Cel: < 0.25 m (b. dobrze < 0.15 m) | XY, Z, R/P
-3. rmse_xy_m [m] | RMSE poziomy (X i Y łącznie) | Cel: < 0.20 m (b. dobrze < 0.12 m) | XY, R/P
-4. rmse_z_m [m] | RMSE pionowy (oś Z) | Cel: < 0.12 m (b. dobrze < 0.08 m) | Z
-5. iae_yaw_rad_s [rad*s] | Całka błędu patrzenia dziobu | Cel: < 3.0 (b. dobrze < 1.5) | YawAngle, YawRate
-6. max_err_yaw_rad [rad] | Największy błąd kursu (1 rad=57.3 deg) | Cel: < 0.20 rad, alarm > 0.45 rad | YawAngle, YawRate
-7. threshold_violation_pct [%] | % czasu poza korytarzem (+/-0.25m XY, +/-0.20m Z) | Cel: -> 0% (dobrze < 20%, b. dobrze < 5%) | XY, Z
-8. overshoot_excess_m_s [m*s] | Całka nadwyżki błędu poza korytarzem (UWAGA: rośnie zarówno przy opóźnieniu nadążania za szybką trajektorią 4.2 m/s, jak i przy przeregulowaniu!) | Cel: -> 0.0 | kp_xy, kd_xy, kp_z
-9. max_err_pos_m [m] | Najgorszy chwilowy błąd 3D | Cel: < 0.50 m (b. dobrze < 0.30 m) | wszystkie
-10. max_err_xy_m [m] | Najgorsze wybicie poziome | Cel: < 0.45 m (b. dobrze < 0.25 m) | XY, R/P
-11. max_err_z_m [m] | Najgorsze odchylenie wysokości | Cel: < 0.25 m (b. dobrze < 0.15 m) | Z
-12. control_tv_rad_s_per_s [(rad/s)/s] | Suma skoków prędkości 4 silników/s (na agresywnej trajektorii 4.2 m/s oceniane WZGLĘDEM Cyklu 0) | Cel: nie pogarszać gwałtownie względem Cyklu 0 (alarm drgań > 2x baseline lub gwałtowny skok z saturacją) | kd_*, kp_rp, kp_yaw
-13. motor_saturation_pct [%] | % czasu z silnikiem >= 795 rad/s | Cel: 0.0% (ok < 2%, alarm > 5%) | kp_z, kp_xy, kp_rp
-14. crashed [bool] (+ completion_pct, crash_time_sec, crash_reason) | Wyłącznie faktyczna wywrotka drona (przechył > 80 deg). Przy crashed=true pozostałe KPI pochodzą z fragmentu lotu przed wywrotką (completion_pct mówi, ile % trasy przeleciał) — użyj tych danych do diagnozy, co wywołało niestabilność, a w polu baza_cykl_nr cofnij się do stabilnego cyklu i złagodź wadliwe nastawy!
-
-6. ZASADY KAMPANII
-- Nie dostajesz jednej oceny punktowej — ważysz samodzielnie kompromis dokładności (XY, Z, Yaw, korytarz) i kultury pracy (TV, saturacja, stabilność).
-- Podajesz bezpośrednio docelowe nieujemne wartości wszystkich 13 nastaw. Zmieniaj świadomie 1-3 powiązane parametry na cykl, stawiając i weryfikując hipotezę na liczbach. Pisz konkretnie po polsku."""
-
+5. TWOJE ZADANIE W KAŻDYM CYKLU
+Samodzielnie przeanalizuj wszystkie metryki z historii, wyciągnij własne wnioski z tego, jak dron zareagował na poprzednie zmiany, i zaproponuj kolejny zestaw 13 nieujemnych nastaw PID. Pisz uzasadnienie jasno i konkretnie po polsku."""
 
 # ==============================================================================
 # 5. WALIDACJA NASTAW I TRWAŁY ZAPIS WSZYSTKICH CYKLI (JSON + CSV + YAML)
@@ -298,18 +261,27 @@ def run_single_trial(trial_id: int, pid_params: dict, reset_state: bool = False)
 
 
 def compact_history_for_llm(records: list) -> str:
-    """Zwarta tabela CSV historii (oszczędza ~60% tokenów względem powtarzanych kluczy JSON)."""
-    param_cols = list(TUNABLE_PARAMS.keys())
-    header = ["cykl", "baza"] + param_cols + KPI_FIELDS
-    lines = [",".join(header)]
+    """Czytelny dla 8B format klucz=wartość (zero przesuwania kolumn jak w CSV)."""
+    lines = []
     for r in records:
         k = r["kpi"]
-        vals = (
-            [str(r["trial_id"]), str(r.get("base_trial_id", "-"))]
-            + [str(r["pid_params"].get(p, "")) for p in param_cols]
-            + [str(k.get(kf, "")) for kf in KPI_FIELDS]
+        p = r["pid_params"]
+        pid_str = (
+            f"kp_xy={p['kp_xy']} ki_xy={p['ki_xy']} kd_xy={p['kd_xy']} | "
+            f"kp_yaw_angle={p['kp_yaw_angle']} | "
+            f"kp_z={p['kp_z']} ki_z={p['ki_z']} kd_z={p['kd_z']} | "
+            f"kp_rp={p['kp_rp']} ki_rp={p['ki_rp']} kd_rp={p['kd_rp']} | "
+            f"kp_yaw={p['kp_yaw']} ki_yaw={p['ki_yaw']} kd_yaw={p['kd_yaw']}"
         )
-        lines.append(",".join(vals))
+        kpi_str = (
+            f"RMSE_3D={k['rmse_pos_m']} RMSE_XY={k['rmse_xy_m']} RMSE_Z={k['rmse_z_m']} "
+            f"IAE_3D={k['iae_pos_m_s']} IAE_Yaw={k['iae_yaw_rad_s']} MaxYaw={k['max_err_yaw_rad']} "
+            f"PozaKor={k['threshold_violation_pct']}% Nadw={k['overshoot_excess_m_s']} "
+            f"MaxXY={k['max_err_xy_m']} MaxZ={k['max_err_z_m']} "
+            f"TV={k['control_tv_rad_s_per_s']} Sat={k['motor_saturation_pct']}% "
+            f"Ukoncz={k.get('completion_pct')}% Crash={k['crashed']}"
+        )
+        lines.append(f"Cykl #{r['trial_id']} (baza={r.get('base_trial_id')}): PID[{pid_str}] => KPI[{kpi_str}]")
     return "\n".join(lines)
 
 
@@ -453,8 +425,6 @@ def auto_recover_drone_on_laptop() -> bool:
         return False
 
 
-if __name__ == "__main__":
-    main()
 # ==============================================================================
 # 7. GŁÓWNA PĘTLA KAMPANII (CYKL 0 BASELINE + 10 CYKLI + PODSUMOWANIE)
 # ==============================================================================
@@ -491,12 +461,6 @@ def main():
 
     # ---------------- CYKLE 1..10 ----------------
     for cycle in range(1, NUM_TUNING_CYCLES + 1):
-        if need_reset:
-            print("\n!!! Poprzedni cykl zakończył się wywrotką — dane z lotu przed wywrotką trafiają teraz do AI.")
-            if not auto_recover_drone_on_laptop():
-                print("Nie udało się automatycznie postawić drona — wykonaj reset ręcznie i zrestartuj kampania.launch.py.")
-                input("Gdy gotowe, wciśnij ENTER...")
-                wait_for_bridge()
 
         print(f"\n================ CYKL {cycle}/{NUM_TUNING_CYCLES} (MYŚLENIE AI...) ================")
         llm_decision, raw_thinking, diag_data = ask_llm_for_cycle(records, cycle, NUM_TUNING_CYCLES)
@@ -545,6 +509,10 @@ def main():
 
         save_campaign_json(json_path, records, ai_best_trial_id)
         save_history_csv(csv_path, records)
+
+        if not auto_recover_drone_on_laptop():
+            input("Reset ręczny w Gazebo + restart kampania.launch.py, potem wciśnij ENTER...")
+            wait_for_bridge()
 
     # ---------------- KOŃCOWA OCENA PO CYKLU 10 ----------------
     print("\n================ KOŃCOWA ANALIZA WSZYSTKICH CYKLI (0..10) ================")
@@ -602,3 +570,5 @@ def main():
     print(f"  - Tabela wszystkich 11 ciągów nastaw i KPI (CSV):  {os.path.abspath(csv_path)}")
     print(f"  - Zwycięskie parametry ROS 2 (YAML):               {os.path.abspath(yaml_path)}")
 
+if __name__ == '__main__':
+    main()
