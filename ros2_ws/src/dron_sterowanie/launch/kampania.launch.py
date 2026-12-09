@@ -24,7 +24,7 @@ def generate_launch_description():
 
         Node(
             package='dron_sterowanie',
-            executable='regulator_node',
+            executable='regulator',
             name='regulator_node',
             output='screen',
             parameters=[params_file, {'use_sim_time': use_sim_time}],

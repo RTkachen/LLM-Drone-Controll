@@ -60,6 +60,7 @@ class AttitudeControllerNode(Node):
             # ==================== [NOWE: PARAMETRY ŚLEDZENIA KĄTA YAW I TRAJEKTORII] ====================
             ('use_yaw_angle_pid', False),  # True = zewnętrzna pętla kąta Yaw (target_yaw -> target_yaw_rate)
             ('use_traj_mode', True),       # True = akceptuje setpointy z /drone/trajectory_setpoint
+            ('armed', True),               # False = natychmiastowe wyłączenie silników (0 rad/s)
             ('target_yaw', 0.0),           # docelowy kąt kursu [rad]
             ('kp_yaw_angle', 2.0),         # wzmocnienie P zewnętrznej pętli kąta Yaw
             ('max_yaw_rate', 1.5),         # limit zadawanej prędkości obrotu [rad/s]
@@ -94,7 +95,7 @@ class AttitudeControllerNode(Node):
         self.use_yaw_pid = bool(self.get_parameter('use_yaw_pid').value)
         self.use_z_pid = bool(self.get_parameter('use_z_pid').value)
         self.use_pos_pid = bool(self.get_parameter('use_pos_pid').value)
-
+        self.armed = bool(self.get_parameter('armed').value)
         # ==================== [NOWE: ODCZYT PARAMETRÓW KĄTA YAW I TRAJEKTORII] ====================
         self.use_yaw_angle_pid = bool(self.get_parameter('use_yaw_angle_pid').value)
         self.use_traj_mode = bool(self.get_parameter('use_traj_mode').value)
@@ -132,7 +133,7 @@ class AttitudeControllerNode(Node):
     # ==================== [NOWE: CALLBACK SETPOINTU TRAJEKTORII] ====================
     def trajectory_callback(self, msg: PoseStamped):
         """Odbiera bieżący punkt zadany P_zad(t) = [X(t), Y(t), Z(t), Yaw(t)] z generatora trajektorii."""
-        if not self.use_traj_mode:
+        if not self.use_traj_mode or not self.armed:
             return
 
         # Przy pierwszym przejściu w tryb pozycyjny czyścimy pamięć PID XY, żeby uniknąć szarpnięcia D
@@ -224,6 +225,17 @@ class AttitudeControllerNode(Node):
                 self.use_z_pid = bool(val)
                 if self.use_z_pid and self.current_z is not None:
                     self.held_z = self.current_z
+            elif name == 'armed':
+                self.armed = bool(val)
+                if not self.armed:
+                    for pid in (self.pid_roll, self.pid_pitch, self.pid_yaw_rate, self.pid_z, self.pid_x, self.pid_y):
+                        pid.reset()
+                    self.held_z = None
+                    self.use_pos_pid = False
+                    self.use_yaw_angle_pid = False
+                    self.get_logger().info('DISARM -> silniki wyłączone (0.0 rad/s).')
+                else:
+                    self.get_logger().info('ARM -> napędy uzbrojone.')
             # ==================== [NOWE: PARAMETRY YAW ANGLE I TRAJEKTORII] ====================
             elif name == 'use_traj_mode':
                 self.use_traj_mode = bool(val)
@@ -284,7 +296,7 @@ class AttitudeControllerNode(Node):
 
         # Detekcja resetu symulacji Gazebo
         if dt < 0.0:
-            self.get_logger().warn('Wykryto restart symulacji Gazebo! Czyszczenie pamięci regulatora.')
+            self.get_logger().warning('Wykryto restart symulacji Gazebo! Czyszczenie pamięci regulatora.')
             self.held_z = None
             self.use_pos_pid = False
             # ==================== [NOWE: RESET PĘTLI KĄTA YAW PO RESTARCIE GAZEBO] ====================
@@ -315,8 +327,18 @@ class AttitudeControllerNode(Node):
         roll, pitch, yaw = euler_from_quaternion(q.x, q.y, q.z, q.w)
         # ==================== [NOWE: ZAPIS BIEŻĄCEGO YAW] ====================
         self.current_yaw = yaw
+
         # =====================================================================
         current_yaw_rate = msg.twist.twist.angular.z
+
+        if not self.armed:
+            for pid in (self.pid_roll, self.pid_pitch, self.pid_yaw_rate, self.pid_z, self.pid_x, self.pid_y):
+                pid.reset()
+            self.held_z = None
+            out_msg = Actuators()
+            out_msg.velocity = [0.0, 0.0, 0.0, 0.0]
+            self.motor_pub.publish(out_msg)
+            return
 
         # ------------------- 1. STEROWANIE WYSOKOŚCIĄ Z -------------------
         if self.use_z_pid:

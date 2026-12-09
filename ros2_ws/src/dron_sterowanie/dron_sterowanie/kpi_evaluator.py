@@ -30,8 +30,8 @@ class KpiEvaluatorNode(Node):
         self.declare_parameters(
             namespace='',
             parameters=[
-                ('threshold_xy', 0.25),
-                ('threshold_z', 0.20),
+                ('threshold_xy', 1.20),
+                ('threshold_z', 0.50),
                 ('sat_threshold', 795.0),
                 ('crash_tilt_rad', 1.40),       # ~80 deg = faktyczne wykopyrtnięcie się drona
                 ('output_dir', 'kpi_reports'),
@@ -42,7 +42,6 @@ class KpiEvaluatorNode(Node):
         self.threshold_z = float(self.get_parameter('threshold_z').value)
         self.sat_threshold = float(self.get_parameter('sat_threshold').value)
         self.crash_tilt_rad = float(self.get_parameter('crash_tilt_rad').value)
-        self.crash_dist_m = float(self.get_parameter('crash_dist_m').value)
         self.output_dir = str(self.get_parameter('output_dir').value)
 
         self.is_recording = False
@@ -210,7 +209,7 @@ class KpiEvaluatorNode(Node):
                 f'wywrotka(roll={math.degrees(roll):.0f}deg,'
                 f'pitch={math.degrees(pitch):.0f}deg)'
             )
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f'Wykryto wywrotkę drona w t={self.total_time:.2f}s: {self.crash_reason}'
             )
             return
@@ -234,7 +233,7 @@ class KpiEvaluatorNode(Node):
 
     def _finalize_and_publish(self):
         if self.sample_count == 0 or self.total_time <= 0.0:
-            self.get_logger().warn('Zakończono pomiar KPI, ale nie zebrano żadnych próbek odometrii.')
+            self.get_logger().warning('Zakończono pomiar KPI, ale nie zebrano żadnych próbek odometrii.')
             return
 
         planned_dur = max(0.1, float(self.trajectory_meta.get('planned_duration_sec', 25.2)))

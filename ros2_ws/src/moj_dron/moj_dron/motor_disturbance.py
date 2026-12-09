@@ -48,7 +48,7 @@ class MotorDisturbanceNode(Node):
         for param in params:
             if param.name == 'alpha':
                 if not (0.0 <= param.value <= 1.0):
-                    self.get_logger().warn('Odrzucono parametr alpha (musi być w przedziale 0.0 - 1.0)!')
+                    self.get_logger().warning('Odrzucono parametr alpha (musi być w przedziale 0.0 - 1.0)!')
                     return SetParametersResult(successful=False, reason='alpha out of range [0, 1]')
                 self.alpha = float(param.value)
                 self.get_logger().info(f'Zaktualizowano alpha = {self.alpha}')
