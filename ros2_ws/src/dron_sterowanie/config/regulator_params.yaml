@@ -7,6 +7,7 @@ regulator_node:
     use_pos_pid: false
     use_yaw_angle_pid: false
     use_traj_mode: true
+    reset_state: false
 
     # Ciąg bazowy zawisu [rad/s]
     base_throttle: 660.4

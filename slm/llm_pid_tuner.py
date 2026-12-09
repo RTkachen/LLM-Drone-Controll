@@ -27,10 +27,11 @@ TRAJECTORY_CONFIG = {
     "duration_sec": 25.2,
 }
 
+# Dopasowane do karty 8 GB VRAM (~6.8 GB przy num_ctx=8192)
 MODEL_OPTIONS = {
     "num_ctx": 8192,
-    "num_predict": 4096,    # duży zapas na pełny łańcuch myślowy (thinking) + końcowy JSON
-    "temperature": 0.2,     # lekkie urozmaicenie hipotez w trakcie rozumowania
+    "num_predict": 3072,    # ~3150 tok wejścia w 10. cyklu + max 3072 wyjścia < 8192
+    "temperature": 0.2,
     "top_p": 0.9,
     "top_k": 40,
     "repeat_penalty": 1.05,
@@ -40,24 +41,37 @@ MODEL_OPTIONS = {
 KEEP_ALIVE = "30m"
 
 # ==============================================================================
-# 2. STROJONE PARAMETRY I PRZELICZNIK PROCENTOWY W PYTHONIE
+# 2. WSZYSTKIE 13 PARAMETRÓW PID (BEZ SZTUCZNYCH PROGÓW GÓRNYCH)
 # ==============================================================================
-# Model podaje wyłącznie zmianę procentową [-50%, +50%], a Python robi arytmetykę i clamp.
-MAX_STEP_PCT = 50.0
-
+# Słownik: nazwa_parametru -> precyzja zaokrąglenia (jedyny bezpiecznik: >= 0.0)
 TUNABLE_PARAMS = {
-    "kp_xy":        {"min": 0.05, "max": 0.50,  "zero_base": 0.05,  "precision": 4},
-    "ki_xy":        {"min": 0.00, "max": 0.08,  "zero_base": 0.01,  "precision": 4},
-    "kd_xy":        {"min": 0.01, "max": 0.35,  "zero_base": 0.02,  "precision": 4},
-    "kp_z":         {"min": 30.0, "max": 130.0, "zero_base": 10.0,  "precision": 2},
-    "kd_z":         {"min": 20.0, "max": 110.0, "zero_base": 10.0,  "precision": 2},
-    "kp_yaw_angle": {"min": 0.50, "max": 5.00,  "zero_base": 0.50,  "precision": 3},
+    # Pętla zewnętrzna pozycji XY (wyjście: kąt [rad] -> SKALA UŁAMKOWA!)
+    "kp_xy": 4, "ki_xy": 4, "kd_xy": 4,
+    # Pętla zewnętrzna kursu Yaw (wyjście: prędkość kątowa [rad/s] -> SKALA ~0.5..5)
+    "kp_yaw_angle": 3,
+    # Tor wysokości Z (wyjście: obroty silników [rad/s] -> SKALA DZIESIĄTKI/SETKI)
+    "kp_z": 2, "ki_z": 2, "kd_z": 2,
+    # Pętla wewnętrzna orientacji Roll/Pitch (wyjście: [rad/s] -> SKALA DZIESIĄTKI/SETKI)
+    "kp_rp": 2, "ki_rp": 2, "kd_rp": 2,
+    # Pętla wewnętrzna prędkości kątowej Yaw (wyjście: [rad/s] -> SKALA DZIESIĄTKI/SETKI)
+    "kp_yaw": 2, "ki_yaw": 2, "kd_yaw": 2,
 }
 
+KPI_FIELDS = [
+    "iae_pos_m_s", "rmse_pos_m", "rmse_xy_m", "rmse_z_m",
+    "iae_yaw_rad_s", "max_err_yaw_rad",
+    "threshold_violation_pct", "overshoot_excess_m_s",
+    "max_err_pos_m", "max_err_xy_m", "max_err_z_m",
+    "control_tv_rad_s_per_s", "motor_saturation_pct",
+    "crashed", "crash_reason",
+]
+
 # ==============================================================================
-# 3. SCHEMAT JSON (ANALIZA KAŻDEGO KPI + ZMIANY PROCENTOWE)
+# 3. SCHEMATY JSON (DECYSJA CYKLU + PODSUMOWANIE PO 10. CYKLU)
 # ==============================================================================
-JSON_SCHEMA = {
+PARAM_SCHEMA_PROPS = {name: {"type": "number"} for name in TUNABLE_PARAMS}
+
+DECISION_SCHEMA = {
     "type": "object",
     "properties": {
         "analiza_kpi_osobno": {"type": "string"},
@@ -65,68 +79,121 @@ JSON_SCHEMA = {
         "plan_korekty": {"type": "string"},
         "najlepszy_cykl_dotychczas": {"type": "integer"},
         "baza_cykl_nr": {"type": "integer"},
-        "kp_xy_zmiana_pct": {"type": "number"},
-        "ki_xy_zmiana_pct": {"type": "number"},
-        "kd_xy_zmiana_pct": {"type": "number"},
-        "kp_z_zmiana_pct": {"type": "number"},
-        "kd_z_zmiana_pct": {"type": "number"},
-        "kp_yaw_angle_zmiana_pct": {"type": "number"},
+        "nowe_nastawy": {
+            "type": "object",
+            "properties": PARAM_SCHEMA_PROPS,
+            "required": list(TUNABLE_PARAMS.keys()),
+        },
     },
     "required": [
         "analiza_kpi_osobno", "wnioski_z_historii", "plan_korekty",
-        "najlepszy_cykl_dotychczas", "baza_cykl_nr",
-        "kp_xy_zmiana_pct", "ki_xy_zmiana_pct", "kd_xy_zmiana_pct",
-        "kp_z_zmiana_pct", "kd_z_zmiana_pct", "kp_yaw_angle_zmiana_pct"
+        "najlepszy_cykl_dotychczas", "baza_cykl_nr", "nowe_nastawy"
     ]
 }
 
-SYSTEM_PROMPT = """Jesteś inżynierem automatyki strojącym kaskadowy regulator PID drona X3 w ROS 2 (trajektoria 3D).
-Analizujesz WSZYSTKIE 7 wskaźników KPI niezależnie (nie ma jednej zagregowanej oceny):
-1. Dokładność 3D: iae_pos_m_s, rmse_pos_m, rmse_xy_m (poziom), rmse_z_m (wysokość) — cel: jak najniższe.
-2. Patrzenie dziobu (Yaw): iae_yaw_rad_s, max_err_yaw_rad — cel: jak najniższe.
-3. Korytarz bezpieczeństwa: threshold_violation_pct (% czasu poza ±0.25m XY / ±0.20m Z) i overshoot_excess_m_s — cel: jak najniższe.
-4. Najgorsze wybicie: max_err_pos_m, max_err_xy_m, max_err_z_m — cel: brak dużych przestrzeliwań.
-5. Kultura pracy silników: control_tv_rad_s_per_s (szarpnięcia) — pilnuj, aby nie rosło gwałtownie (optymalnie < 400, alarm > 600).
-6. Saturacja napędu: motor_saturation_pct — cel: bliska 0% (powyżej 5% oznacza zbyt agresywne nastawy).
-7. Bezpieczeństwo: crashed (True = dyskwalifikacja, musisz cofnąć bazę do stabilnego cyklu i zmniejszyć agresywne wzmocnienia).
+FINAL_SUMMARY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "najlepszy_cykl_koncowy": {"type": "integer"},
+        "uzasadnienie_wyboru": {"type": "string"},
+        "podsumowanie_kampanii": {"type": "string"},
+    },
+    "required": ["najlepszy_cykl_koncowy", "uzasadnienie_wyboru", "podsumowanie_kampanii"]
+}
 
-ZASADY PRACY:
-- NIE obliczasz nowych wartości liczbowych parametrów PID — robi to Python.
-- Wybierasz numer cyklu bazowego ("baza_cykl_nr" z dotychczasowej historii, od którego startujesz kolejną zmianę) oraz wskazujesz "najlepszy_cykl_dotychczas".
-- Dla każdego z 6 parametrów podajesz wyłącznie ZMIANĘ PROCENTOWĄ w zakresie od -50 do +50 (np. 25 oznacza +25%, -15 oznacza -15%, 0 oznacza bez zmian).
-- Jeśli parametr wynosi obecnie 0.0 (np. ki_xy=0.0) i chcesz go delikatnie włączyć, podaj dodatni procent (np. 15 lub 25) — Python aktywuje go od małej wartości startowej.
-- Zmieniaj świadomie 1-3 parametry na cykl, żeby móc jednoznacznie ocenić efekt każdej decyzji.
-- Pisz analizę konkretnie po polsku, odnosząc się do liczb z raportu KPI."""
+# Przypominajka doklejana na końcu wiadomości każdego cyklu
+REMINDER_JSON = {
+    "skale_uwaga": "kp_xy/ki_xy/kd_xy są ~1000x mniejsze (ułamki, wyjście w [rad]) niż kp_z/kp_rp/kp_yaw (dziesiątki/setki, wyjście w [rad/s] silników)!",
+    "cele_kpi": {
+        "bezpieczenstwo": "crashed=false, motor_saturation_pct < 2%, control_tv < 500 (cel < 350)",
+        "tor_3d": "rmse_xy < 0.20 m, rmse_z < 0.12 m, threshold_violation_pct -> 0%, overshoot_excess -> 0",
+        "kurs_yaw": "iae_yaw < 3.0 rad*s, max_err_yaw < 0.20 rad"
+    },
+    "zasady": [
+        "W 'nowe_nastawy' wpisz BEZPOŚREDNIO pełne docelowe wartości >= 0.0 (NIE różnice ani procenty).",
+        "Niezmieniane parametry przepisz dokładnie z cyklu bazowego ('baza_cykl_nr').",
+        "Zmieniaj 1-3 powiązane parametry w jednym cyklu; przy crash/pogorszeniu cofnij 'baza_cykl_nr' do najlepszego stabilnego cyklu."
+    ]
+}
+
+# ==============================================================================
+# 4. PROMPT WSTĘPNY (MODEL SDF + KASKADA WEW/ZEW + SKALE + JEDNOLITE KPI)
+# ==============================================================================
+SYSTEM_PROMPT = """Jesteś inżynierem automatyki prowadzącym 10-cyklową kampanię strojenia kaskadowego regulatora PID drona X3 (ROS 2 / Gazebo, pętla 50 Hz).
+
+1. MODEL FIZYCZNY OBIEKTU (x3.sdf)
+- Quadrotor w układzie X, osie ROS 2 FLU (+X przód, +Y lewo, +Z góra), włączony wpływ powietrza (enable_wind=true).
+- Masa całkowita: 1.52 kg (kadłub 1.50 kg + 4 wirniki po 0.005 kg); obrys 0.47x0.47x0.11 m; promień śmigła 0.10 m.
+- Momenty bezwładności (ASYMETRIA!): Ixx=0.0348 kg*m^2 (Roll - najszybszy), Iyy=0.0700 kg*m^2 (Pitch - ponad 2x cięższy niż Roll), Izz=0.0977 kg*m^2 (Yaw - największa bezwładność).
+- Położenie wirników (lekka niesymetria przód/tył): przód (+0.13, +/-0.22 m), tył (-0.13, +/-0.20 m).
+- Napęd: ciąg zawisu base_throttle=660.4 rad/s (z kompensacją przechyłu 1/(cos(roll)*cos(pitch))), zakres silników [0, 800] rad/s (zapas ok. 140 rad/s ponad zawis). Mikser X ma desaturację z priorytetem orientacji.
+
+2. ARCHITEKTURA KASKADOWA: PĘTLA ZEWNĘTRZNA vs WEWNĘTRZNA (KLUCZOWE RÓŻNICE SKAL!)
+Układ składa się z dwóch warstw o zupełnie innych jednostkach wyjścia i rzędach wielkości wzmocnień:
+A) PĘTLA ZEWNĘTRZNA (nadrzędna - steruje pozycją i kursem, generuje wartości zadane dla pętli wewnętrznej):
+   - Tor XY (kp_xy, ki_xy, kd_xy): wejście = błąd pozycji [m] -> wyjście = zadany kąt przechyłu Roll/Pitch [rad] (twardy limit max_tilt=+/-0.35 rad ~20 deg, i_limit=0.10), po obrocie R_z(-yaw).
+     UWAGA KRYTYCZNA: wzmocnienia k_xy są o ~1000x MNIEJSZE (ułamki rzędu 0.05..0.5) niż pozostałe regulatory! Błąd 1 m * 0.12 = 0.12 rad (~7 deg). Zbyt duże kp_xy natychmiast nasyca max_tilt i powoduje oscylacje/crash.
+   - Tor kąta Yaw (kp_yaw_angle): regulator P; wejście = wrap_to_pi(yaw_d - yaw) [rad] -> wyjście = zadana prędkość obrotu target_yaw_rate [rad/s] (limit +/-1.5 rad/s). Skala rzędu ~0.5..5.0.
+B) PĘTLA WEWNĘTRZNA (podrzędna - szybka, stabilizuje orientację i zasila bezpośrednio Mikser X w [rad/s] silników):
+   - Tor Roll/Pitch (kp_rp, ki_rp, kd_rp): wejście = błąd kąta [rad] -> wyjście = moment obrotowy silników [rad/s] (out_limit=140, i_limit=30). Skala: dziesiątki/setki.
+   - Tor prędkości Yaw (kp_yaw, ki_yaw, kd_yaw): wejście = błąd prędkości kątowej [rad/s] -> wyjście = moment Yaw [rad/s] (out_limit=80, i_limit=20). Skala: dziesiątki/setki.
+C) TOR WYSOKOŚCI Z (bezpośrednio do Miksera X):
+   - pid_z (kp_z, ki_z, kd_z): wejście = błąd wysokości [m] -> wyjście = korekta ciągu [rad/s] (out_limit=120, i_limit=40). Skala: dziesiątki/setki.
+Zasada kaskady: pętla wewnętrzna (rp, yaw) musi być szybka i wytłumiona, aby poprawnie wykonywać polecenia pętli zewnętrznej (xy, yaw_angle).
+
+3. TRAJEKTORIA TESTOWA (Lissajous 3D 1:2:3, bez feedforwardu)
+- x=10*sin(0.25t), y=6*sin(0.50t), z=5+2*sin(0.75t), czas T=25.2 s, zasięg 20x12x4 m (Z: 3..7 m), Vmax ~4.2 m/s, dziób patrzy stycznie (atan2(vy,vx)).
+
+4. PARAMETRY PID (13 zmiennych, wszystkie >= 0.0)
+Konwencja: PARAMETR | Warstwa/Tor | Rola | Za niski -> | Za wysoki ->
+- kp_xy | Zewn. XY | Sztywność toru poziomego [rad/m] | Duże rmse_xy, opóźnienie | Przeregulowanie, nasycenie max_tilt, oscylacje
+- ki_xy | Zewn. XY | Kasowanie stałego dryfu XY | Stały uchyb poziomy | Pływanie i opóźnienie fazy na łukach (często najlepiej 0 lub b. małe)
+- kd_xy | Zewn. XY | Hamowanie przed zakrętem | Wysokie max_err_xy, bujanie | Nerwowe przechyły, skok control_tv
+- kp_yaw_angle | Zewn. Yaw | Szybkość kierowania dziobu [1/s] | Wysokie iae_yaw, spóźniony dziób | Przeregulowanie obrotu, skok control_tv
+- kp_z | Tor Z | Sztywność wysokości [rad/s na m] | Wysokie rmse_z/max_err_z | Oscylacje Z, saturacja silników (>=795)
+- ki_z | Tor Z | Kompensacja błędu ciągu zawisu | Stały offset wysokości | Powolne bujanie pionowe
+- kd_z | Tor Z | Tłumienie wznoszenia/nurkowania | Przestrzeliwanie szczytów Z | Bardzo silny wzrost control_tv (4 silniki naraz)
+- kp_rp | Wewn. R/P | Sztywność trzymania zadanego kąta | Wolna reakcja na pętlę XY (opóźnienie) | Drgania kadłuba (szybciej w Roll przez małe Ixx), wysoki TV
+- ki_rp | Wewn. R/P | Kasowanie asymetrii momentów | Lekki przechył resztkowy | Bujanie kątowe, opóźnienie fazy
+- kd_rp | Wewn. R/P | Tłumienie prędkości kątowej R/P | Oscylacje przy zmianie kąta | Silne szarpnięcia silników (wysoki control_tv)
+- kp_yaw | Wewn. YawRate | Reakcja momentu na prędkość Yaw | Dziób ociężały (duże Izz=0.0977) | Drgania w osi Yaw, wzrost control_tv
+- ki_yaw | Wewn. YawRate | Kasowanie stałego błędu prędkości Yaw | Błąd ustalony prędkości obrotu | Opóźnienie i przeregulowanie obrotu
+- kd_yaw | Wewn. YawRate | Tłumienie szarpnięć Yaw | Lekkie drgania na końcu skrętu | Wzmacnianie szumu, wzrost control_tv
+
+5. KATALOG KPI (JEDNOLITA KONWENCJA)
+Konwencja: KLUCZ [jedn.] | Co mierzy | Cel i progi | Powiązane tory
+1. iae_pos_m_s [m*s] | Całka błędu odległości 3D w 25.2 s | Cel: -> 0 (dobrze < 8.0, b. dobrze < 4.0) | XY, Z, R/P
+2. rmse_pos_m [m] | Pierwiastek błędu śr.-kw. 3D | Cel: < 0.25 m (b. dobrze < 0.15 m) | XY, Z, R/P
+3. rmse_xy_m [m] | RMSE poziomy (X i Y łącznie) | Cel: < 0.20 m (b. dobrze < 0.12 m) | XY, R/P
+4. rmse_z_m [m] | RMSE pionowy (oś Z) | Cel: < 0.12 m (b. dobrze < 0.08 m) | Z
+5. iae_yaw_rad_s [rad*s] | Całka błędu patrzenia dziobu | Cel: < 3.0 (b. dobrze < 1.5) | YawAngle, YawRate
+6. max_err_yaw_rad [rad] | Największy błąd kursu (1 rad=57.3 deg) | Cel: < 0.20 rad, alarm > 0.45 rad | YawAngle, YawRate
+7. threshold_violation_pct [%] | % czasu poza korytarzem (+/-0.25m XY, +/-0.20m Z) | Cel: -> 0% (dobrze < 20%, b. dobrze < 5%) | XY, Z
+8. overshoot_excess_m_s [m*s] | Całka nadwyżki wystającej poza korytarz | Cel: -> 0.0 (b. dobrze < 0.5) | kd_xy, kp_xy, kd_z
+9. max_err_pos_m [m] | Najgorszy chwilowy błąd 3D | Cel: < 0.50 m (b. dobrze < 0.30 m) | wszystkie
+10. max_err_xy_m [m] | Najgorsze wybicie poziome | Cel: < 0.45 m (b. dobrze < 0.25 m) | XY, R/P
+11. max_err_z_m [m] | Najgorsze odchylenie wysokości | Cel: < 0.25 m (b. dobrze < 0.15 m) | Z
+12. control_tv_rad_s_per_s [(rad/s)/s] | Suma skoków prędkości 4 silników na sekundę | Cel: < 350 (ok < 500, alarm drgań > 700) | kd_*, kp_rp, kp_yaw
+13. motor_saturation_pct [%] | % czasu z silnikiem >= 795 rad/s | Cel: 0.0% (ok < 2%, alarm > 5%) | kp_z, kp_xy, kp_rp
+14. crashed [bool] (+ crash_reason) | Przechył > 60 deg, odlot > 7 m lub ziemia | Cel: false (true = dyskwalifikacja) | powrót do stabilnej bazy
+
+6. ZASADY KAMPANII
+- Nie dostajesz jednej oceny punktowej — ważysz samodzielnie kompromis dokładności (XY, Z, Yaw, korytarz) i kultury pracy (TV, saturacja, stabilność).
+- Podajesz bezpośrednio docelowe nieujemne wartości wszystkich 13 nastaw. Zmieniaj świadomie 1-3 powiązane parametry na cykl, stawiając i weryfikując hipotezę na liczbach. Pisz konkretnie po polsku."""
 
 
 # ==============================================================================
-# 4. PRZELICZANIE PROCENTOWE I TRWAŁY ZAPIS (JSON + CSV + YAML ROS 2)
+# 5. WALIDACJA NASTAW I TRWAŁY ZAPIS WSZYSTKICH CYKLI (JSON + CSV + YAML)
 # ==============================================================================
-def apply_percent_changes(base_params: dict, llm_json: dict) -> tuple:
-    """Przelicza zmiany procentowe modelu na dokładne wartości PID w bezpiecznych granicach."""
-    new_params = {}
-    applied_pcts = {}
-
-    for name, cfg in TUNABLE_PARAMS.items():
-        old_val = float(base_params[name])
-        raw_pct = float(llm_json.get(f"{name}_zmiana_pct", 0.0))
-        pct = max(-MAX_STEP_PCT, min(MAX_STEP_PCT, raw_pct))
-
-        if abs(pct) < 1e-6:
-            val = old_val
-        elif old_val == 0.0:
-            # Start z zera proporcjonalny do zadanego procentu (np. +25% -> 0.25 * zero_base)
-            val = cfg["zero_base"] * (pct / 100.0) if pct > 0.0 else 0.0
-        else:
-            val = old_val * (1.0 + pct / 100.0)
-            if cfg["min"] == 0.0 and pct < 0.0 and val < cfg["zero_base"] * 0.05:
-                val = 0.0
-
-        val = max(cfg["min"], min(cfg["max"], val))
-        new_params[name] = round(val, cfg["precision"])
-        applied_pcts[name] = round(pct, 1)
-
-    return new_params, applied_pcts
+def extract_target_params(base_params: dict, llm_json: dict) -> dict:
+    """Odczytuje bezpośrednie wartości wszystkich 13 nastaw (jedyny bezpiecznik: >= 0.0)."""
+    proposed = llm_json.get("nowe_nastawy", {})
+    next_params = {}
+    for name, precision in TUNABLE_PARAMS.items():
+        raw_val = proposed.get(name, base_params[name])
+        val = max(0.0, float(raw_val))
+        next_params[name] = round(val, precision)
+    return next_params
 
 
 def clean_json_response(raw_text: str) -> dict:
@@ -148,7 +215,6 @@ def clean_json_response(raw_text: str) -> dict:
 
 
 def save_ros2_yaml(filepath: str, full_params: dict, comment_header: str = ""):
-    """Zapisuje nastawy w formacie gotowym dla `ros2 param load /regulator_node plik.yaml`."""
     lines = []
     if comment_header:
         for line in comment_header.splitlines():
@@ -162,17 +228,9 @@ def save_ros2_yaml(filepath: str, full_params: dict, comment_header: str = ""):
 
 
 def save_history_csv(filepath: str, records: list):
-    """Zapisuje płaską tabelę: każdy wiersz to jeden cykl (ciąg nastaw PID + wszystkie KPI)."""
-    fieldnames = [
-        "cykl", "baza_cykl_nr",
-        "kp_xy", "ki_xy", "kd_xy", "kp_z", "kd_z", "kp_yaw_angle",
-        "iae_pos_m_s", "rmse_pos_m", "rmse_xy_m", "rmse_z_m",
-        "iae_yaw_rad_s", "max_err_yaw_rad",
-        "threshold_violation_pct", "overshoot_excess_m_s",
-        "max_err_pos_m", "max_err_xy_m", "max_err_z_m",
-        "control_tv_rad_s_per_s", "motor_saturation_pct",
-        "crashed", "crash_reason"
-    ]
+    """Zapisuje WSZYSTKIE cykle (0..N): wszystkie 13 nastaw PID + wszystkie KPI."""
+    param_names = list(TUNABLE_PARAMS.keys())
+    fieldnames = ["cykl", "baza_cykl_nr"] + param_names + KPI_FIELDS
     with open(filepath, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -181,16 +239,16 @@ def save_history_csv(filepath: str, records: list):
                 "cykl": r["trial_id"],
                 "baza_cykl_nr": r.get("base_trial_id", ""),
             }
-            for p in TUNABLE_PARAMS:
+            for p in param_names:
                 row[p] = r["pid_params"].get(p, "")
             k = r["kpi"]
-            for kf in fieldnames[8:]:
+            for kf in KPI_FIELDS:
                 row[kf] = k.get(kf, "")
             writer.writerow(row)
 
 
 # ==============================================================================
-# 5. KOMUNIKACJA Z MOST_AI (LAPTOP) I OLLAMA (PC)
+# 6. KOMUNIKACJA Z MOST_AI (LAPTOP) I OLLAMA (PC)
 # ==============================================================================
 def fetch_all_pid_params() -> dict:
     res = requests.get(f"{LAPTOP_URL}/params", timeout=5)
@@ -244,56 +302,34 @@ def run_single_trial(trial_id: int, pid_params: dict, reset_state: bool = False)
 
 
 def compact_history_for_llm(records: list) -> list:
-    """Pełna tabela wszystkich 7 KPI i nastaw PID dla każdego dotychczasowego cyklu."""
+    """Zwarta tabela wszystkich dotychczasowych cykli (13 nastaw + KPI) oszczędzająca tokeny."""
     out = []
     for r in records:
         k = r["kpi"]
         out.append({
             "cykl": r["trial_id"],
-            "nastawy_pid": r["pid_params"],
-            "kpi": {
-                "iae_pos_m_s": k.get("iae_pos_m_s"),
-                "rmse_pos_m": k.get("rmse_pos_m"),
-                "rmse_xy_m": k.get("rmse_xy_m"),
-                "rmse_z_m": k.get("rmse_z_m"),
-                "iae_yaw_rad_s": k.get("iae_yaw_rad_s"),
-                "max_err_yaw_rad": k.get("max_err_yaw_rad"),
-                "threshold_violation_pct": k.get("threshold_violation_pct"),
-                "overshoot_excess_m_s": k.get("overshoot_excess_m_s"),
-                "max_err_xy_m": k.get("max_err_xy_m"),
-                "max_err_z_m": k.get("max_err_z_m"),
-                "control_tv_rad_s_per_s": k.get("control_tv_rad_s_per_s"),
-                "motor_saturation_pct": k.get("motor_saturation_pct"),
-                "crashed": k.get("crashed"),
-                "crash_reason": k.get("crash_reason"),
-            }
+            "baza": r.get("base_trial_id"),
+            "pid": r["pid_params"],
+            "kpi": {kf: k.get(kf) for kf in KPI_FIELDS},
         })
     return out
 
 
-def ask_llm_with_thinking(records: list, cycle_num: int, total_cycles: int) -> tuple:
-    user_payload = json.dumps({
-        "etap_kampanii": f"Przygotowanie nastaw na cykl {cycle_num} z {total_cycles}",
-        "dostepne_cykle_do_wyboru_bazy": [r["trial_id"] for r in records],
-        "historia_cykli_pid_i_kpi": compact_history_for_llm(records),
-        "limity_parametrow_w_pythonie": {k: [v["min"], v["max"]] for k, v in TUNABLE_PARAMS.items()},
-        "dozwolony_zakres_zmiany_pct": [-MAX_STEP_PCT, MAX_STEP_PCT],
-    }, ensure_ascii=False)
-
+def call_ollama_structured(user_payload_dict: dict, schema: dict) -> tuple:
     payload = {
         "model": MODEL_NAME,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_payload},
+            # separators=(',', ':') oszczędza ok. 15-20% tokenów w historii bez utraty danych
+            {"role": "user", "content": json.dumps(user_payload_dict, ensure_ascii=False, separators=(",", ":"))},
         ],
         "stream": False,
-        "think": True,          # PEŁNE ROZUMOWANIE QWEN3 WŁĄCZONE
+        "think": True,
         "options": MODEL_OPTIONS,
         "keep_alive": KEEP_ALIVE,
-        "format": JSON_SCHEMA,
+        "format": schema,
     }
-
-    response = requests.post(OLLAMA_URL, json=payload, timeout=180)
+    response = requests.post(OLLAMA_URL, json=payload, timeout=240)
     response.raise_for_status()
     data = response.json()
     msg = data.get("message", {})
@@ -303,11 +339,32 @@ def ask_llm_with_thinking(records: list, cycle_num: int, total_cycles: int) -> t
     if not raw_content.strip():
         raise ValueError(
             f"Pusty JSON po etapie thinking (done_reason={data.get('done_reason')}). "
-            f"Zwiększ num_predict (obecnie {MODEL_OPTIONS['num_predict']})."
+            f"Sprawdź zużycie tokenów: prompt={data.get('prompt_eval_count')}, eval={data.get('eval_count')}."
         )
 
-    parsed = clean_json_response(raw_content)
-    return parsed, raw_thinking, data
+    return clean_json_response(raw_content), raw_thinking, data
+
+
+def ask_llm_for_cycle(records: list, cycle_num: int, total_cycles: int) -> tuple:
+    user_payload = {
+        "etap": f"Przygotowanie nastaw na cykl {cycle_num} z {total_cycles}",
+        "dostepne_cykle": [r["trial_id"] for r in records],
+        "historia": compact_history_for_llm(records),
+        "przypomnienie": REMINDER_JSON,
+    }
+    return call_ollama_structured(user_payload, DECISION_SCHEMA)
+
+
+def ask_llm_final_summary(records: list) -> tuple:
+    user_payload = {
+        "etap": "KONIEC KAMPANII — wybierz najlepszy cykl ze WSZYSTKICH (0..10) i podsumuj wnioski.",
+        "dostepne_cykle": [r["trial_id"] for r in records],
+        "historia": compact_history_for_llm(records),
+        "przypomnienie": {
+            "zadanie": "Wskaż 'najlepszy_cykl_koncowy' (crashed=false), uzasadnij liczbami KPI i podsumuj zależności fizyczne."
+        }
+    }
+    return call_ollama_structured(user_payload, FINAL_SUMMARY_SCHEMA)
 
 
 def print_kpi_line(trial_id: int, kpi: dict):
@@ -321,8 +378,33 @@ def print_kpi_line(trial_id: int, kpi: dict):
     )
 
 
+def print_token_diag(diag_data: dict):
+    p_tok = diag_data.get("prompt_eval_count", 0)
+    e_tok = diag_data.get("eval_count", 0)
+    total_tok = p_tok + e_tok
+    ctx = MODEL_OPTIONS["num_ctx"]
+    tok_s = e_tok / max(1e-9, diag_data.get("eval_duration", 1) / 1e9)
+    print(
+        f"[DIAG LLM]: wejście={p_tok} tok + wyjście={e_tok} tok = {total_tok}/{ctx} "
+        f"({100.0 * total_tok / ctx:.1f}% kontekstu) | {tok_s:.1f} tok/s | done={diag_data.get('done_reason')}"
+    )
+
+
+def save_campaign_json(filepath: str, records: list, best_id: int, final_summary=None):
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump({
+            "model": MODEL_NAME,
+            "think_enabled": True,
+            "num_ctx": MODEL_OPTIONS["num_ctx"],
+            "trajectory": TRAJECTORY_CONFIG,
+            "ai_selected_best_trial_id": best_id,
+            "final_summary": final_summary,
+            "records": records,
+        }, f, indent=2, ensure_ascii=False)
+
+
 # ==============================================================================
-# 6. GŁÓWNA PĘTLA KAMPANII (CYKL 0 BASELINE + 10 CYKLI STROJENIA)
+# 7. GŁÓWNA PĘTLA KAMPANII (CYKL 0 BASELINE + 10 CYKLI + PODSUMOWANIE)
 # ==============================================================================
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -331,10 +413,10 @@ def main():
     csv_path = os.path.join(OUTPUT_DIR, f"historia_{ts}.csv")
     yaml_path = os.path.join(OUTPUT_DIR, f"wybrane_nastawy_{ts}.yaml")
 
-    print(f"=== KAMPANIA STROJENIA PID Z ROZUMOWANIEM ({MODEL_NAME}, think=True) ===")
+    print(f"=== KAMPANIA STROJENIA PID — 13 PARAMETRÓW ({MODEL_NAME}, ctx={MODEL_OPTIONS['num_ctx']}, think=True) ===")
     all_initial_params = fetch_all_pid_params()
     initial_tunable = {k: float(all_initial_params[k]) for k in TUNABLE_PARAMS}
-    print(f"Początkowe nastawy z /regulator_node: {initial_tunable}")
+    print(f"Początkowe nastawy (13 param.): {initial_tunable}")
 
     records = []
 
@@ -344,12 +426,13 @@ def main():
         "trial_id": 0,
         "base_trial_id": None,
         "pid_params": initial_tunable,
-        "applied_pcts": {},
         "kpi": baseline_kpi,
         "llm_decision": None,
         "raw_thinking": None,
     })
     print_kpi_line(0, baseline_kpi)
+    save_campaign_json(json_path, records, 0)
+    save_history_csv(csv_path, records)
 
     need_reset = bool(baseline_kpi.get("crashed", False))
     ai_best_trial_id = 0
@@ -361,21 +444,18 @@ def main():
             input("Zresetuj symulację w Gazebo (kliknij Play) i wciśnij ENTER...")
 
         print(f"\n================ CYKL {cycle}/{NUM_TUNING_CYCLES} (MYŚLENIE AI...) ================")
-        llm_decision, raw_thinking, diag_data = ask_llm_with_thinking(records, cycle, NUM_TUNING_CYCLES)
-
-        tok_s = diag_data.get("eval_count", 0) / max(1e-9, diag_data.get("eval_duration", 1) / 1e9)
-        eval_cnt = diag_data.get("eval_count", 0)
+        llm_decision, raw_thinking, diag_data = ask_llm_for_cycle(records, cycle, NUM_TUNING_CYCLES)
+        print_token_diag(diag_data)
 
         if raw_thinking:
             preview = raw_thinking.strip()
-            print(f"[WEWNĘTRZNE MYŚLENIE ({len(preview)} znaków, {eval_cnt} tok @ {tok_s:.1f} tok/s)]:")
+            print(f"[WEWNĘTRZNE MYŚLENIE ({len(preview)} znaków)]:")
             print(preview[:700] + ("...\n(pełna treść zapisana w JSON)" if len(preview) > 700 else ""))
 
-        print(f"\n[ANALIZA KPI]:     {llm_decision['analiza_kpi_osobno']}")
-        print(f"[WNIOSKI]:         {llm_decision['wnioski_z_historii']}")
-        print(f"[PLAN KOREKTY]:    {llm_decision['plan_korekty']}")
+        print(f"\n[ANALIZA KPI]:  {llm_decision['analiza_kpi_osobno']}")
+        print(f"[WNIOSKI]:      {llm_decision['wnioski_z_historii']}")
+        print(f"[PLAN KOREKTY]: {llm_decision['plan_korekty']}")
 
-        # Walidacja numeru cyklu bazowego (gdyby model podał nieistniejący lub crashed)
         valid_ids = {r["trial_id"]: r for r in records}
         req_best = int(llm_decision.get("najlepszy_cykl_dotychczas", ai_best_trial_id))
         if req_best in valid_ids and not valid_ids[req_best]["kpi"].get("crashed", False):
@@ -386,13 +466,13 @@ def main():
             base_id = ai_best_trial_id
 
         base_params = valid_ids[base_id]["pid_params"]
-        next_params, applied_pcts = apply_percent_changes(base_params, llm_decision)
+        next_params = extract_target_params(base_params, llm_decision)
 
         changes_str = ", ".join(
-            f"{k}: {base_params[k]} -> {next_params[k]} ({applied_pcts[k]:+.1f}%)"
+            f"{k}: {base_params[k]} -> {next_params[k]}"
             for k in TUNABLE_PARAMS
-            if abs(applied_pcts[k]) > 0.0
-        ) or "brak zmian (0%)"
+            if abs(next_params[k] - base_params[k]) > 1e-9
+        ) or "brak zmian"
         print(f"[BAZA=Cykl #{base_id} | Najlepszy wg AI=Cykl #{ai_best_trial_id}] Zmiany: {changes_str}")
 
         kpi = run_single_trial(cycle, next_params, reset_state=need_reset)
@@ -402,26 +482,38 @@ def main():
             "trial_id": cycle,
             "base_trial_id": base_id,
             "pid_params": next_params,
-            "applied_pcts": applied_pcts,
             "kpi": kpi,
             "llm_decision": llm_decision,
             "raw_thinking": raw_thinking,
         })
         print_kpi_line(cycle, kpi)
 
-        # Trwały zapis przyrostowy po każdym cyklu (JSON + CSV)
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump({
-                "model": MODEL_NAME,
-                "think_enabled": True,
-                "trajectory": TRAJECTORY_CONFIG,
-                "ai_selected_best_trial_id": ai_best_trial_id,
-                "records": records,
-            }, f, indent=2, ensure_ascii=False)
+        save_campaign_json(json_path, records, ai_best_trial_id)
         save_history_csv(csv_path, records)
 
-    # ---------------- PODSUMOWANIE I ZAPIS GOTOWEGO PLIKU YAML ----------------
-    print("\n==================== PODSUMOWANIE KAMPANII (WSZYSTKIE CYKLE) ====================")
+    # ---------------- KOŃCOWA OCENA PO CYKLU 10 ----------------
+    print("\n================ KOŃCOWA ANALIZA WSZYSTKICH CYKLI (0..10) ================")
+    final_summary, final_thinking, final_diag = ask_llm_final_summary(records)
+    print_token_diag(final_diag)
+
+    valid_ids = {r["trial_id"]: r for r in records}
+    chosen_id = int(final_summary.get("najlepszy_cykl_koncowy", ai_best_trial_id))
+    if chosen_id in valid_ids and not valid_ids[chosen_id]["kpi"].get("crashed", False):
+        ai_best_trial_id = chosen_id
+
+    print(f"[WYBRANY CYKL]: #{ai_best_trial_id}")
+    print(f"[UZASADNIENIE]: {final_summary['uzasadnienie_wyboru']}")
+    print(f"[PODSUMOWANIE]: {final_summary['podsumowanie_kampanii']}")
+
+    save_campaign_json(
+        json_path,
+        records,
+        ai_best_trial_id,
+        final_summary={"decision": final_summary, "raw_thinking": final_thinking},
+    )
+
+    # ---------------- TABELA PODSUMOWUJĄCA I ZAPIS YAML ----------------
+    print("\n==================== TABELA KAMPANII (WSZYSTKIE CYKLE) ====================")
     print(f"{'Cykl':>4} | {'RMSE_XY':>7} | {'RMSE_Z':>6} | {'IAE_Yaw':>7} | {'PozaKor%':>8} | {'MaxXY':>6} | {'TV':>6} | {'Sat%':>5} | {'Crash'}")
     print("-" * 82)
     for r in records:
@@ -434,7 +526,7 @@ def main():
             f"{k['motor_saturation_pct']:>4.1f}% | {k['crashed']}"
         )
 
-    best_rec = next(r for r in records if r["trial_id"] == ai_best_trial_id)
+    best_rec = valid_ids[ai_best_trial_id]
     final_full_params = dict(all_initial_params)
     final_full_params.update(best_rec["pid_params"])
 
@@ -450,11 +542,10 @@ def main():
 
     set_pid_params_on_laptop(best_rec["pid_params"])
     print(f"\nWgrano do /regulator_node nastawy z cyklu #{ai_best_trial_id}: {best_rec['pid_params']}")
-    print(f"Zapisane pliki kampanii:")
-    print(f"  - Pełny log + łańcuch myślenia (JSON): {os.path.abspath(json_path)}")
-    print(f"  - Tabela ciągów nastaw i KPI (CSV):    {os.path.abspath(csv_path)}")
-    print(f"  - Gotowe parametry ROS 2 (YAML):       {os.path.abspath(yaml_path)}")
-    print(f"    (wczytanie później: ros2 param load /regulator_node {yaml_path})")
+    print("Zapisane pliki kampanii:")
+    print(f"  - Pełny log wszystkich 11 cykli + myślenie (JSON): {os.path.abspath(json_path)}")
+    print(f"  - Tabela wszystkich 11 ciągów nastaw i KPI (CSV):  {os.path.abspath(csv_path)}")
+    print(f"  - Zwycięskie parametry ROS 2 (YAML):               {os.path.abspath(yaml_path)}")
 
 
 if __name__ == "__main__":
