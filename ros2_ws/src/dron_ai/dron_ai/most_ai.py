@@ -56,6 +56,7 @@ class MostAINode(Node):
 
         self.lock = threading.Lock()
         self.current_pos = {'x': 0.0, 'y': 0.0, 'z': 0.0}
+        self.current_speed = 0.0
         self.current_phase = 'IDLE'
         self.trial_status = 'idle'  # idle | running | finished
         self.current_trial_id = 0
@@ -85,7 +86,12 @@ class MostAINode(Node):
             'y': round(float(p.y), 2),
             'z': round(float(p.z), 2),
         }
-
+        lin = msg.twist.twist.linear
+        ang = msg.twist.twist.angular
+        self.current_speed = (
+            math.sqrt(lin.x * lin.x + lin.y * lin.y + lin.z * lin.z)
+            + math.sqrt(ang.x * ang.x + ang.y * ang.y + ang.z * ang.z)
+        )
         # ==================== [NOWE: DETEKCJA WYWROTKI > 80 DEG W TRACKING I TAKEOFF] ====================
         now_sim = self._sim_now_sec()
         flipped = abs(roll) > FLIP_THRESHOLD_RAD or abs(pitch) > FLIP_THRESHOLD_RAD
@@ -94,7 +100,7 @@ class MostAINode(Node):
             if self.current_phase == 'TRACKING':
                 if flipped and self.abort_trigger_sim_sec is None:
                     self.abort_trigger_sim_sec = now_sim
-                    self.get_logger().warn(
+                    self.get_logger().warning(
                         f'Wykryto wywrotkę (>80 deg: R={math.degrees(roll):.0f}, P={math.degrees(pitch):.0f}) '
                         '-> przerwanie próby za 0.2s czasu symulacji.'
                     )
@@ -106,7 +112,7 @@ class MostAINode(Node):
             elif self.current_phase == 'TAKEOFF' and flipped:
                 # Dron wywrócił się jeszcze zanim zaczęła się trajektoria -> wyślij syntetyczny raport crasha
                 self.abort_sent = True
-                self.get_logger().warn('Wykryto wywrotkę już w fazie TAKEOFF -> natychmiastowe przerwanie.')
+                self.get_logger().warning('Wykryto wywrotkę już w fazie TAKEOFF -> natychmiastowe przerwanie.')
                 self.publish_traj_cmd({'cmd': 'stop'})
                 self.set_parameters_async({'reset_state': True})
                 with self.lock:
@@ -144,13 +150,14 @@ class MostAINode(Node):
             self.get_logger().error('Odebrano niepoprawny JSON na /drone/kpi_report.')
             return
 
+        # ==================== [NOWE: ROZBROJENIE SILNIKÓW PO KAŻDYM CYKLU] ====================
         with self.lock:
             self.last_kpi_report = report
             if self.trial_status == 'running':
                 self.trial_status = 'finished'
-                if report.get('crashed', False):
-                    self.publish_traj_cmd({'cmd': 'stop'})
-                    self.set_parameters_async({'reset_state': True})
+                self.publish_traj_cmd({'cmd': 'stop'})
+                self.set_parameters_async({'armed': False, 'reset_state': True})
+        # ======================================================================================
 
         self.get_logger().info(
             f'Odebrano raport KPI (próba #{self.current_trial_id}): '
@@ -159,25 +166,47 @@ class MostAINode(Node):
         )
 
     # ==================== [NOWE: AUTOMATYCZNE STAWIANIE DRONA W GAZEBO BEZ RESETU /CLOCK] ====================
-    def _discover_gazebo_set_pose(self):
-        if self._gz_cli and self._set_pose_service:
-            return self._gz_cli, self._set_pose_service
-
+    def _discover_gazebo_services(self):
         cli = shutil.which('gz') or shutil.which('ign')
         if not cli:
             raise RuntimeError('Nie znaleziono narzędzia `gz` ani `ign` w PATH.')
 
         proc = subprocess.run([cli, 'service', '-l'], capture_output=True, text=True, timeout=5)
+        control_srv = None
+        set_pose_srv = None
         for line in proc.stdout.splitlines():
             s = line.strip()
-            if s.startswith('/world/') and s.endswith('/set_pose'):
-                self._gz_cli = cli
-                self._set_pose_service = s
-                return cli, s
+            if s.startswith('/world/') and s.endswith('/control'):
+                control_srv = s
+            elif s.startswith('/world/') and s.endswith('/set_pose'):
+                set_pose_srv = s
 
-        raise RuntimeError('Nie znaleziono serwisu /world/<nazwa>/set_pose w uruchomionym Gazebo.')
+        self.get_logger().info(
+            f'Wykryte serwisy Gazebo ({cli}): control={control_srv}, set_pose={set_pose_srv}'
+        )
+        return cli, control_srv, set_pose_srv
 
-    def _call_set_pose(self, cli: str, service: str, entity_name: str, z: float = 0.12) -> bool:
+    def _call_reset_models_only(self, cli: str, control_srv: str) -> bool:
+        """Resetuje pozycje, orientacje i WSZYSTKIE prędkości modeli bez cofania zegara /clock."""
+        msg_prefix = 'gz.msgs' if cli.endswith('gz') else 'ignition.msgs'
+        cmd = [
+            cli, 'service', '-s', control_srv,
+            '--reqtype', f'{msg_prefix}.WorldControl',
+            '--reptype', f'{msg_prefix}.Boolean',
+            '--timeout', '3000',
+            '--req', 'reset: {model_only: true}',
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+        ok = (proc.returncode == 0 and 'true' in proc.stdout.lower())
+        if not ok:
+            self.get_logger().warning(
+                f'model_only nie powiodło się (rc={proc.returncode}): '
+                f'stdout={proc.stdout.strip()!r}, stderr={proc.stderr.strip()!r}'
+            )
+        return ok
+
+    def _call_set_pose(self, cli: str, service: str, entity_name: str, z: float = 0.10) -> bool:
+        """Fallback: przestawia wskazany model do pionu w (0, 0, z)."""
         msg_prefix = 'gz.msgs' if cli.endswith('gz') else 'ignition.msgs'
         req = (
             f'name: "{entity_name}", '
@@ -192,50 +221,54 @@ class MostAINode(Node):
             '--req', req,
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
-        return proc.returncode == 0 and 'true' in proc.stdout.lower()
+        ok = (proc.returncode == 0 and 'true' in proc.stdout.lower())
+        if not ok:
+            self.get_logger().warning(
+                f'set_pose({entity_name}) nie powiodło się (rc={proc.returncode}): '
+                f'stdout={proc.stdout.strip()!r}, stderr={proc.stderr.strip()!r}'
+            )
+        return ok
 
     def recover_drone_in_gazebo(self) -> dict:
-        """
-        Stawia wywróconego drona z powrotem na koła/płozy w (0, 0, 0.12) BEZ resetowania /clock.
-        """
-        self.get_logger().info('AUTO-RECOVERY: wyłączanie silników i stawianie drona do pionu...')
+        """Wyłącza silniki, stawia X3 na punkcie startowym przez set_pose i czeka na bezruch."""
+        self.get_logger().info('RESET CYKLU: DISARM + ustawianie X3 na punkcie startowym...')
         self.publish_traj_cmd({'cmd': 'stop'})
         try:
-            self.set_parameters_sync({'reset_state': True})
+            self.set_parameters_sync({'armed': False, 'reset_state': True})
         except Exception as e:
-            self.get_logger().warn(f'AUTO-RECOVERY reset_state warn: {e}')
+            self.get_logger().warning(f'RESET CYKLU disarm warn: {e}')
 
-        # Czas na wygaszenie wirników i opadnięcie na ziemię
-        time.sleep(1.2)
+        time.sleep(0.3)
 
-        cli, service = self._discover_gazebo_set_pose()
-        candidates = [self._gz_entity_name] if self._gz_entity_name else ['X3', 'x3', 'X3/base_link']
+        cli, _, set_pose_srv = self._discover_gazebo_services()
+        if not set_pose_srv:
+            return {'status': 'failed', 'error': 'Nie znaleziono serwisu /world/.../set_pose.'}
 
-        chosen = None
-        for name in candidates:
-            if name and self._call_set_pose(cli, service, name, z=0.15):
-                chosen = name
-                self._gz_entity_name = name
+        entity = self._gz_entity_name or 'X3'
+        if not self._call_set_pose(cli, set_pose_srv, entity, z=0.08):
+            return {'status': 'failed', 'error': f'set_pose odrzuciło encję {entity}.'}
+        self._gz_entity_name = entity
+
+        # Wygaszenie resztkowej prędkości na ziemi (max 2.5 s)
+        t0 = time.time()
+        re_posed = False
+        while time.time() - t0 < 2.5:
+            time.sleep(0.2)
+            if self.current_speed < 0.05:
                 break
-
-        if not chosen:
-            return {
-                'status': 'failed',
-                'error': f'Serwis {service} odrzucił nazwy encji: {candidates}',
-            }
-
-        # Drugie postawienie po 0.4s wygasza ewentualny resztkowy ruch obrotowy po teleportacji
-        time.sleep(0.4)
-        self._call_set_pose(cli, service, chosen, z=0.10)
-        time.sleep(0.5)
+            if not re_posed and (time.time() - t0) > 0.6:
+                self._call_set_pose(cli, set_pose_srv, entity, z=0.06)
+                re_posed = True
 
         try:
-            self.set_parameters_sync({'reset_state': True})
+            self.set_parameters_sync({'armed': False, 'reset_state': True})
         except Exception:
             pass
 
-        self.get_logger().info(f'AUTO-RECOVERY zakończone sukcesem (serwis={service}, encja={chosen}).')
-        return {'status': 'ok', 'service': service, 'entity': chosen}
+        self.get_logger().info(
+            f'RESET CYKLU OK (set_pose: {entity}, prędkość końcowa={self.current_speed:.3f}).'
+        )
+        return {'status': 'ok', 'method': 'set_pose', 'entity': entity}
     # =========================================================================================================
 
     def publish_traj_cmd(self, payload: dict):
@@ -322,10 +355,10 @@ class MostAINode(Node):
 
         return all(r.successful for r in result_holder['res'].results)
 
+    # 4. Podmień metodę start_trial (zawsze reset stanu -> wgranie PID -> uzbrojenie -> start):
     def start_trial(self, data: dict) -> dict:
         pid_params = data.get('pid_params', {})
         traj_cfg = data.get('trajectory', {})
-        reset_first = bool(data.get('reset_state', False))
 
         now_sim = self._sim_now_sec()
         with self.lock:
@@ -336,13 +369,14 @@ class MostAINode(Node):
             self.abort_trigger_sim_sec = None
             self.abort_sent = False
 
-        if reset_first:
-            self.set_parameters_sync({'reset_state': True})
-
+        # Zawsze czyścimy całki, wgrywamy nastawy PID i dopiero wtedy uzbrajamy silniki
+        self.set_parameters_sync({'reset_state': True})
         if pid_params:
             self.set_parameters_sync(pid_params)
             self.last_applied_params = dict(pid_params)
             self.get_logger().info(f'Próba #{self.current_trial_id} (t_sim={now_sim:.1f}s) -> PID: {pid_params}')
+
+        self.set_parameters_sync({'armed': True})
 
         cmd_payload = {'cmd': 'start'}
         cmd_payload.update(traj_cfg)

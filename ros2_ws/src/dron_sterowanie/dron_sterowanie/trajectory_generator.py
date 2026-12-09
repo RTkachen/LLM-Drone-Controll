@@ -39,7 +39,7 @@ class TrajectoryGeneratorNode(Node):
                 ('altitude', 5.0),           # wysokość bazowa Z0 [m]
                 ('z_amp', 2.0),              # amplituda w osi Z [m] -> lot w zakresie 3.0..7.0 m
                 ('omega', 0.25),             # prędkość kątowa [rad/s] -> pełna pętla ~25.13 s, Vmax ~4.2 m/s
-                ('takeoff_sec', 6.0),        # czas na dojście do (0, 0, 5.0) i ustawienie dziobu
+                ('takeoff_sec', 10.0),        # czas na dojście do (0, 0, 5.0) i ustawienie dziobu
                 ('duration_sec', 25.2),      # 1 pełne zamknięte okrążenie
                 ('rate_hz', 50.0),           # częstotliwość publikacji setpointu [Hz]
                 ('look_ahead_yaw', True),    # dziób patrzy wzdłuż wektora prędkości poziomej
@@ -208,7 +208,7 @@ class TrajectoryGeneratorNode(Node):
 
         elapsed = (now - self.start_time).nanoseconds / 1e9
         if elapsed < 0.0:
-            self.get_logger().warn('Wykryto restart zegara Gazebo -> przejście generatora w IDLE.')
+            self.get_logger().warning('Wykryto restart zegara Gazebo -> przejście generatora w IDLE.')
             self.running = False
             self.hold_after_done = False
             self.start_time = None
@@ -245,8 +245,12 @@ class TrajectoryGeneratorNode(Node):
             if self.phase != 'DONE':
                 self.phase = 'DONE'
                 self.running = False
+                self.hold_after_done = False
                 self._publish_phase()
-                self.get_logger().info('FAZA 3/3 [DONE]: pętla ukończona, zawis w oczekiwaniu na kolejny cykl.')
+                self.get_logger().info('FAZA 3/3 [DONE]: pętla ukończona -> zatrzymanie setpointów do resetu.')
+            active_msg.data = False
+            self.active_pub.publish(active_msg)
+            return
             if self.final_pose is None:
                 self.final_pose = self._evaluate_trajectory(self.duration_sec)
             x, y, z, yaw = self.final_pose

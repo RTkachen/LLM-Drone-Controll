@@ -41,3 +41,9 @@ env/
 # =========================
 .DS_Store
 Thumbs.db
+
+# =========================
+# Wyniki testów i kampanii AI
+# =========================
+kampanie_pid/
+kpi_reports/
