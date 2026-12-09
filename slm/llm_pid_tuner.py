@@ -30,7 +30,7 @@ TRAJECTORY_CONFIG = {
 # Dopasowane do karty 8 GB VRAM (~6.8 GB przy num_ctx=8192)
 MODEL_OPTIONS = {
     "num_ctx": 8192,
-    "num_predict": 3072,    # ~3150 tok wejścia w 10. cyklu + max 3072 wyjścia < 8192
+    "num_predict": 4096,
     "temperature": 0.2,
     "top_p": 0.9,
     "top_k": 40,
@@ -63,7 +63,7 @@ KPI_FIELDS = [
     "threshold_violation_pct", "overshoot_excess_m_s",
     "max_err_pos_m", "max_err_xy_m", "max_err_z_m",
     "control_tv_rad_s_per_s", "motor_saturation_pct",
-    "crashed", "crash_reason",
+    "completion_pct", "crashed", "crash_time_sec", "crash_reason",
 ]
 
 # ==============================================================================
@@ -103,16 +103,12 @@ FINAL_SUMMARY_SCHEMA = {
 
 # Przypominajka doklejana na końcu wiadomości każdego cyklu
 REMINDER_JSON = {
-    "skale_uwaga": "kp_xy/ki_xy/kd_xy są ~1000x mniejsze (ułamki, wyjście w [rad]) niż kp_z/kp_rp/kp_yaw (dziesiątki/setki, wyjście w [rad/s] silników)!",
-    "cele_kpi": {
-        "bezpieczenstwo": "crashed=false, motor_saturation_pct < 2%, control_tv < 500 (cel < 350)",
-        "tor_3d": "rmse_xy < 0.20 m, rmse_z < 0.12 m, threshold_violation_pct -> 0%, overshoot_excess -> 0",
-        "kurs_yaw": "iae_yaw < 3.0 rad*s, max_err_yaw < 0.20 rad"
-    },
+    "skale_uwaga": "kp_xy/ki_xy/kd_xy to ułamki (wyjście [rad]), a kp_z/kp_rp/kp_yaw to dziesiątki/setki (wyjście [rad/s]).",
+    "uwaga_diagnostyczna": "Na szybkiej trajektorii 4.2 m/s duże rmse_xy i overshoot_excess najczęściej wynikają ze ZBYT SŁABEGO kp_xy (opóźnienie nadążania), nie z przeregulowania! Porównuj control_tv względem Cyklu 0.",
     "zasady": [
-        "W 'nowe_nastawy' wpisz BEZPOŚREDNIO pełne docelowe wartości >= 0.0 (NIE różnice ani procenty).",
-        "Niezmieniane parametry przepisz dokładnie z cyklu bazowego ('baza_cykl_nr').",
-        "Zmieniaj 1-3 powiązane parametry w jednym cyklu; przy crash/pogorszeniu cofnij 'baza_cykl_nr' do najlepszego stabilnego cyklu."
+        "W 'nowe_nastawy' podaj BEZPOŚREDNIO pełne docelowe wartości >= 0.0. Niezmieniane przepisz z 'baza_cykl_nr'.",
+        "Zmieniaj 1-3 powiązane parametry na cykl. Przy crash lub pogorszeniu cofnij 'baza_cykl_nr' do najlepszego cyklu.",
+        "WAŻNE: Myśl zwięźle (krótkie punkty, max ~350 słów), aby zawsze wystarczyło tokenów na pełny JSON!"
     ]
 }
 
@@ -169,13 +165,13 @@ Konwencja: KLUCZ [jedn.] | Co mierzy | Cel i progi | Powiązane tory
 5. iae_yaw_rad_s [rad*s] | Całka błędu patrzenia dziobu | Cel: < 3.0 (b. dobrze < 1.5) | YawAngle, YawRate
 6. max_err_yaw_rad [rad] | Największy błąd kursu (1 rad=57.3 deg) | Cel: < 0.20 rad, alarm > 0.45 rad | YawAngle, YawRate
 7. threshold_violation_pct [%] | % czasu poza korytarzem (+/-0.25m XY, +/-0.20m Z) | Cel: -> 0% (dobrze < 20%, b. dobrze < 5%) | XY, Z
-8. overshoot_excess_m_s [m*s] | Całka nadwyżki wystającej poza korytarz | Cel: -> 0.0 (b. dobrze < 0.5) | kd_xy, kp_xy, kd_z
+8. overshoot_excess_m_s [m*s] | Całka nadwyżki błędu poza korytarzem (UWAGA: rośnie zarówno przy opóźnieniu nadążania za szybką trajektorią 4.2 m/s, jak i przy przeregulowaniu!) | Cel: -> 0.0 | kp_xy, kd_xy, kp_z
 9. max_err_pos_m [m] | Najgorszy chwilowy błąd 3D | Cel: < 0.50 m (b. dobrze < 0.30 m) | wszystkie
 10. max_err_xy_m [m] | Najgorsze wybicie poziome | Cel: < 0.45 m (b. dobrze < 0.25 m) | XY, R/P
 11. max_err_z_m [m] | Najgorsze odchylenie wysokości | Cel: < 0.25 m (b. dobrze < 0.15 m) | Z
-12. control_tv_rad_s_per_s [(rad/s)/s] | Suma skoków prędkości 4 silników na sekundę | Cel: < 350 (ok < 500, alarm drgań > 700) | kd_*, kp_rp, kp_yaw
+12. control_tv_rad_s_per_s [(rad/s)/s] | Suma skoków prędkości 4 silników/s (na agresywnej trajektorii 4.2 m/s oceniane WZGLĘDEM Cyklu 0) | Cel: nie pogarszać gwałtownie względem Cyklu 0 (alarm drgań > 2x baseline lub gwałtowny skok z saturacją) | kd_*, kp_rp, kp_yaw
 13. motor_saturation_pct [%] | % czasu z silnikiem >= 795 rad/s | Cel: 0.0% (ok < 2%, alarm > 5%) | kp_z, kp_xy, kp_rp
-14. crashed [bool] (+ crash_reason) | Przechył > 60 deg, odlot > 7 m lub ziemia | Cel: false (true = dyskwalifikacja) | powrót do stabilnej bazy
+14. crashed [bool] (+ completion_pct, crash_time_sec, crash_reason) | Wyłącznie faktyczna wywrotka drona (przechył > 80 deg). Przy crashed=true pozostałe KPI pochodzą z fragmentu lotu przed wywrotką (completion_pct mówi, ile % trasy przeleciał) — użyj tych danych do diagnozy, co wywołało niestabilność, a w polu baza_cykl_nr cofnij się do stabilnego cyklu i złagodź wadliwe nastawy!
 
 6. ZASADY KAMPANII
 - Nie dostajesz jednej oceny punktowej — ważysz samodzielnie kompromis dokładności (XY, Z, Yaw, korytarz) i kultury pracy (TV, saturacja, stabilność).
@@ -301,48 +297,72 @@ def run_single_trial(trial_id: int, pid_params: dict, reset_state: bool = False)
             )
 
 
-def compact_history_for_llm(records: list) -> list:
-    """Zwarta tabela wszystkich dotychczasowych cykli (13 nastaw + KPI) oszczędzająca tokeny."""
-    out = []
+def compact_history_for_llm(records: list) -> str:
+    """Zwarta tabela CSV historii (oszczędza ~60% tokenów względem powtarzanych kluczy JSON)."""
+    param_cols = list(TUNABLE_PARAMS.keys())
+    header = ["cykl", "baza"] + param_cols + KPI_FIELDS
+    lines = [",".join(header)]
     for r in records:
         k = r["kpi"]
-        out.append({
-            "cykl": r["trial_id"],
-            "baza": r.get("base_trial_id"),
-            "pid": r["pid_params"],
-            "kpi": {kf: k.get(kf) for kf in KPI_FIELDS},
-        })
-    return out
-
-
-def call_ollama_structured(user_payload_dict: dict, schema: dict) -> tuple:
-    payload = {
-        "model": MODEL_NAME,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            # separators=(',', ':') oszczędza ok. 15-20% tokenów w historii bez utraty danych
-            {"role": "user", "content": json.dumps(user_payload_dict, ensure_ascii=False, separators=(",", ":"))},
-        ],
-        "stream": False,
-        "think": True,
-        "options": MODEL_OPTIONS,
-        "keep_alive": KEEP_ALIVE,
-        "format": schema,
-    }
-    response = requests.post(OLLAMA_URL, json=payload, timeout=240)
-    response.raise_for_status()
-    data = response.json()
-    msg = data.get("message", {})
-    raw_thinking = msg.get("thinking", "")
-    raw_content = msg.get("content", "")
-
-    if not raw_content.strip():
-        raise ValueError(
-            f"Pusty JSON po etapie thinking (done_reason={data.get('done_reason')}). "
-            f"Sprawdź zużycie tokenów: prompt={data.get('prompt_eval_count')}, eval={data.get('eval_count')}."
+        vals = (
+            [str(r["trial_id"]), str(r.get("base_trial_id", "-"))]
+            + [str(r["pid_params"].get(p, "")) for p in param_cols]
+            + [str(k.get(kf, "")) for kf in KPI_FIELDS]
         )
+        lines.append(",".join(vals))
+    return "\n".join(lines)
 
-    return clean_json_response(raw_content), raw_thinking, data
+
+def call_ollama_structured(user_payload_dict: dict, schema: dict, max_retries: int = 3) -> tuple:
+    last_error = None
+    for attempt in range(1, max_retries + 1):
+        # W 1. i 2. próbie pełne myślenie; w 3. (ratunkowej) bez think, żeby nie stracić kampanii
+        use_think = (attempt < max_retries)
+        req_payload = dict(user_payload_dict)
+        if attempt > 1:
+            req_payload["uwaga_ponowienie"] = (
+                "Poprzednia odpowiedź została ucięta przed końcem JSON! "
+                "Skróć wewnętrzne rozumowanie o połowę i napisz zwięzłe pola tekstowe."
+            )
+
+        payload = {
+            "model": MODEL_NAME,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps(req_payload, ensure_ascii=False, separators=(",", ":"))},
+            ],
+            "stream": False,
+            "think": use_think,
+            "options": MODEL_OPTIONS,
+            "keep_alive": KEEP_ALIVE,
+            "format": schema,
+        }
+
+        try:
+            response = requests.post(OLLAMA_URL, json=payload, timeout=240)
+            response.raise_for_status()
+            data = response.json()
+            msg = data.get("message", {})
+            raw_thinking = msg.get("thinking", "")
+            raw_content = msg.get("content", "")
+
+            if not raw_content.strip():
+                raise ValueError(f"Pusty JSON (done_reason={data.get('done_reason')})")
+
+            parsed = clean_json_response(raw_content)
+            return parsed, raw_thinking, data
+
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_error = exc
+            p_tok = data.get("prompt_eval_count", "?") if "data" in locals() else "?"
+            e_tok = data.get("eval_count", "?") if "data" in locals() else "?"
+            done = data.get("done_reason", "?") if "data" in locals() else "?"
+            print(
+                f" -> [OSTRZEŻENIE LLM próba {attempt}/{max_retries}]: {exc} "
+                f"(prompt={p_tok}, eval={e_tok}, done={done}, think={use_think}) — ponawiam..."
+            )
+
+    raise RuntimeError(f"Nie udało się uzyskać poprawnego JSON-a po {max_retries} próbach: {last_error}")
 
 
 def ask_llm_for_cycle(records: list, cycle_num: int, total_cycles: int) -> tuple:
@@ -402,7 +422,39 @@ def save_campaign_json(filepath: str, records: list, best_id: int, final_summary
             "records": records,
         }, f, indent=2, ensure_ascii=False)
 
+def wait_for_bridge(timeout_sec: float = 60.0):
+    """Czeka, aż most_ai na laptopie znów odpowie po restarcie Gazebo i kampania.launch.py."""
+    print("Oczekiwanie na gotowość most_ai...")
+    t0 = time.time()
+    while time.time() - t0 < timeout_sec:
+        try:
+            r = requests.get(f"{LAPTOP_URL}/state", timeout=2)
+            if r.status_code == 200:
+                print("Most AI gotowy.")
+                return
+        except requests.exceptions.RequestException:
+            pass
+        time.sleep(1.0)
+    raise TimeoutError("Most AI nie odpowiedział po restarcie.")
 
+def auto_recover_drone_on_laptop() -> bool:
+    """Prosi most_ai o automatyczne postawienie drona w Gazebo (bez resetu /clock)."""
+    print(" -> [AUTO-RECOVERY] Automatyczne stawianie drona do pionu w Gazebo...")
+    try:
+        res = requests.post(f"{LAPTOP_URL}/recover", timeout=20)
+        data = res.json()
+        if res.status_code == 200 and data.get("status") == "ok":
+            print(f" -> [AUTO-RECOVERY] OK ({data.get('service')}, encja={data.get('entity')}). Kontynuuję kampanię!")
+            return True
+        print(f" -> [AUTO-RECOVERY BŁĄD]: {data}")
+        return False
+    except requests.exceptions.RequestException as e:
+        print(f" -> [AUTO-RECOVERY BŁĄD SIECI]: {e}")
+        return False
+
+
+if __name__ == "__main__":
+    main()
 # ==============================================================================
 # 7. GŁÓWNA PĘTLA KAMPANII (CYKL 0 BASELINE + 10 CYKLI + PODSUMOWANIE)
 # ==============================================================================
@@ -440,8 +492,11 @@ def main():
     # ---------------- CYKLE 1..10 ----------------
     for cycle in range(1, NUM_TUNING_CYCLES + 1):
         if need_reset:
-            print("\n!!! Poprzedni cykl zakończył się CRASH-em.")
-            input("Zresetuj symulację w Gazebo (kliknij Play) i wciśnij ENTER...")
+            print("\n!!! Poprzedni cykl zakończył się wywrotką — dane z lotu przed wywrotką trafiają teraz do AI.")
+            if not auto_recover_drone_on_laptop():
+                print("Nie udało się automatycznie postawić drona — wykonaj reset ręcznie i zrestartuj kampania.launch.py.")
+                input("Gdy gotowe, wciśnij ENTER...")
+                wait_for_bridge()
 
         print(f"\n================ CYKL {cycle}/{NUM_TUNING_CYCLES} (MYŚLENIE AI...) ================")
         llm_decision, raw_thinking, diag_data = ask_llm_for_cycle(records, cycle, NUM_TUNING_CYCLES)
@@ -547,6 +602,3 @@ def main():
     print(f"  - Tabela wszystkich 11 ciągów nastaw i KPI (CSV):  {os.path.abspath(csv_path)}")
     print(f"  - Zwycięskie parametry ROS 2 (YAML):               {os.path.abspath(yaml_path)}")
 
-
-if __name__ == "__main__":
-    main()

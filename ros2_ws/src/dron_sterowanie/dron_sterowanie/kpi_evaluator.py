@@ -30,14 +30,11 @@ class KpiEvaluatorNode(Node):
         self.declare_parameters(
             namespace='',
             parameters=[
-                ('threshold_xy', 0.25),          # próg korytarza w osiach X, Y [m]
-                ('threshold_z', 0.20),           # próg w osi Z [m]
-                ('sat_threshold', 795.0),        # próg uznania saturacji silnika [rad/s]
-                ('crash_tilt_rad', 1.05),        # przechył > 60 deg uznawany za rozbicie [rad]
-                # ==================== [NOWE: WIĘKSZY LIMIT ODLOTU + DEDYKOWANY KATALOG] ====================
-                ('crash_dist_m', 7.0),           # dopasowane do dużych trajektorii (R=8 m)
-                ('output_dir', 'kpi_reports'),   # katalog zapisu raportów względem CWD
-                # ===========================================================================================
+                ('threshold_xy', 0.25),
+                ('threshold_z', 0.20),
+                ('sat_threshold', 795.0),
+                ('crash_tilt_rad', 1.40),       # ~80 deg = faktyczne wykopyrtnięcie się drona
+                ('output_dir', 'kpi_reports'),
             ]
         )
 
@@ -98,6 +95,7 @@ class KpiEvaluatorNode(Node):
 
         self.crashed = False
         self.crash_reason = 'none'
+        self.crash_time_sec = None
 
         self.ref_path = Path()
         self.ref_path.header.frame_id = 'world'
@@ -151,7 +149,8 @@ class KpiEvaluatorNode(Node):
 
         if not self.is_recording or self.last_setpoint is None:
             return
-
+        if self.crashed:
+            return
         if self.last_odom_time is None:
             self.last_odom_time = now
             return
@@ -203,17 +202,18 @@ class KpiEvaluatorNode(Node):
 
         if self.last_motor_speeds is not None and max(self.last_motor_speeds[:4]) >= self.sat_threshold:
             self.sat_time += dt
-
-        if not self.crashed:
-            if abs(roll) > self.crash_tilt_rad or abs(pitch) > self.crash_tilt_rad:
-                self.crashed = True
-                self.crash_reason = f'przechyl>{math.degrees(self.crash_tilt_rad):.0f}deg'
-            elif e_pos > self.crash_dist_m:
-                self.crashed = True
-                self.crash_reason = f'odlot>{self.crash_dist_m:.1f}m'
-            elif pos.z < 0.25:
-                self.crashed = True
-                self.crash_reason = 'uderzenie_w_ziemie'
+        
+        if abs(roll) > self.crash_tilt_rad or abs(pitch) > self.crash_tilt_rad:
+            self.crashed = True
+            self.crash_time_sec = self.total_time
+            self.crash_reason = (
+                f'wywrotka(roll={math.degrees(roll):.0f}deg,'
+                f'pitch={math.degrees(pitch):.0f}deg)'
+            )
+            self.get_logger().warn(
+                f'Wykryto wywrotkę drona w t={self.total_time:.2f}s: {self.crash_reason}'
+            )
+            return
 
         self.path_decimation += 1
         if self.path_decimation % 5 == 0:
@@ -236,6 +236,9 @@ class KpiEvaluatorNode(Node):
         if self.sample_count == 0 or self.total_time <= 0.0:
             self.get_logger().warn('Zakończono pomiar KPI, ale nie zebrano żadnych próbek odometrii.')
             return
+
+        planned_dur = max(0.1, float(self.trajectory_meta.get('planned_duration_sec', 25.2)))
+        completion_pct = round(min(100.0, 100.0 * self.total_time / planned_dur), 1)
 
         now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         file_ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -268,6 +271,8 @@ class KpiEvaluatorNode(Node):
             'motor_saturation_pct': round(100.0 * self.sat_time / self.total_time, 2),
             'crashed': self.crashed,
             'crash_reason': self.crash_reason,
+            'completion_pct': completion_pct,
+            'crash_time_sec': round(self.crash_time_sec, 2) if self.crash_time_sec is not None else None,
         }
 
         report_json = json.dumps(report, indent=2, ensure_ascii=False)

@@ -1,7 +1,10 @@
 import http.server
 import json
 import math
+import shutil
+import subprocess
 import threading
+import time
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
@@ -18,6 +21,9 @@ PID_PARAM_NAMES = [
     'kp_yaw', 'ki_yaw', 'kd_yaw',
 ]
 
+# Spójny z kpi_evaluator.py próg faktycznej wywrotki (> 80 deg)
+FLIP_THRESHOLD_RAD = 1.40
+
 
 def euler_roll_pitch_from_q(x: float, y: float, z: float, w: float):
     sinr = 2.0 * (w * x + y * z)
@@ -33,7 +39,7 @@ class MostAINode(Node):
     def __init__(self):
         super().__init__('most_ai_node')
         sim_mode = self.get_parameter('use_sim_time').value
-        self.get_logger().info(f'Most AI [KPI & PID Bridge] uruchomiony (use_sim_time={sim_mode}).')
+        self.get_logger().info(f'Most AI [KPI & Auto-Recovery Bridge] uruchomiony (use_sim_time={sim_mode}).')
 
         self.set_param_client = self.create_client(SetParameters, '/regulator_node/set_parameters')
         self.get_param_client = self.create_client(GetParameters, '/regulator_node/get_parameters')
@@ -53,15 +59,18 @@ class MostAINode(Node):
         self.current_phase = 'IDLE'
         self.trial_status = 'idle'  # idle | running | finished
         self.current_trial_id = 0
-        # ==================== [NOWE: WSPÓLNY CZAS SYMULACJI] ====================
         self.trial_start_sim_sec = None
         self.abort_trigger_sim_sec = None
-        # ========================================================================
         self.last_kpi_report = None
         self.last_applied_params = {}
         self.abort_sent = False
 
-        self.get_logger().info('Most AI gotowy na porcie 5000 (wspólny zegar ROS 2).')
+        # Cache dla automatycznego stawiania drona w Gazebo (set_pose)
+        self._gz_cli = None
+        self._set_pose_service = None
+        self._gz_entity_name = None
+
+        self.get_logger().info('Most AI gotowy na porcie 5000 (auto-recovery włączone).')
 
     def _sim_now_sec(self) -> float:
         return self.get_clock().now().nanoseconds / 1e9
@@ -77,19 +86,53 @@ class MostAINode(Node):
             'z': round(float(p.z), 2),
         }
 
-        # ==================== [NOWE: PRZERWANIE AWARYJNE OPARTE O CZAS SYMULACJI] ====================
+        # ==================== [NOWE: DETEKCJA WYWROTKI > 80 DEG W TRACKING I TAKEOFF] ====================
         now_sim = self._sim_now_sec()
-        if self.trial_status == 'running' and self.current_phase == 'TRACKING':
-            if not self.abort_sent and (abs(roll) > 1.13 or abs(pitch) > 1.13):
-                if self.abort_trigger_sim_sec is None:
+        flipped = abs(roll) > FLIP_THRESHOLD_RAD or abs(pitch) > FLIP_THRESHOLD_RAD
+
+        if self.trial_status == 'running' and not self.abort_sent:
+            if self.current_phase == 'TRACKING':
+                if flipped and self.abort_trigger_sim_sec is None:
                     self.abort_trigger_sim_sec = now_sim
-                    self.get_logger().warn('Wykryto silny przechył (>65 deg) -> odliczanie 0.25s czasu symulacji przed przerwaniem.')
-            if self.abort_trigger_sim_sec is not None and not self.abort_sent:
-                if (now_sim - self.abort_trigger_sim_sec) >= 0.25:
+                    self.get_logger().warn(
+                        f'Wykryto wywrotkę (>80 deg: R={math.degrees(roll):.0f}, P={math.degrees(pitch):.0f}) '
+                        '-> przerwanie próby za 0.2s czasu symulacji.'
+                    )
+                if self.abort_trigger_sim_sec is not None and (now_sim - self.abort_trigger_sim_sec) >= 0.2:
                     self.abort_sent = True
                     self.publish_traj_cmd({'cmd': 'stop'})
                     self.set_parameters_async({'reset_state': True})
-        # =============================================================================================
+
+            elif self.current_phase == 'TAKEOFF' and flipped:
+                # Dron wywrócił się jeszcze zanim zaczęła się trajektoria -> wyślij syntetyczny raport crasha
+                self.abort_sent = True
+                self.get_logger().warn('Wykryto wywrotkę już w fazie TAKEOFF -> natychmiastowe przerwanie.')
+                self.publish_traj_cmd({'cmd': 'stop'})
+                self.set_parameters_async({'reset_state': True})
+                with self.lock:
+                    self.last_kpi_report = {
+                        'duration_sec': 0.0,
+                        'samples': 0,
+                        'iae_pos_m_s': 0.0,
+                        'rmse_pos_m': 0.0,
+                        'rmse_xy_m': 0.0,
+                        'rmse_z_m': 0.0,
+                        'iae_yaw_rad_s': 0.0,
+                        'max_err_yaw_rad': 0.0,
+                        'threshold_violation_pct': 100.0,
+                        'overshoot_excess_m_s': 0.0,
+                        'max_err_pos_m': 0.0,
+                        'max_err_xy_m': 0.0,
+                        'max_err_z_m': 0.0,
+                        'control_tv_rad_s_per_s': 0.0,
+                        'motor_saturation_pct': 0.0,
+                        'completion_pct': 0.0,
+                        'crashed': True,
+                        'crash_time_sec': 0.0,
+                        'crash_reason': f'wywrotka_w_takeoff(roll={math.degrees(roll):.0f}deg,pitch={math.degrees(pitch):.0f}deg)',
+                    }
+                    self.trial_status = 'finished'
+        # =================================================================================================
 
     def phase_callback(self, msg: String):
         self.current_phase = msg.data
@@ -112,8 +155,88 @@ class MostAINode(Node):
         self.get_logger().info(
             f'Odebrano raport KPI (próba #{self.current_trial_id}): '
             f'RMSE_XY={report.get("rmse_xy_m")}m, RMSE_Z={report.get("rmse_z_m")}m, '
-            f'IAE_Yaw={report.get("iae_yaw_rad_s")}, Crashed={report.get("crashed")}'
+            f'Ukończono={report.get("completion_pct")}%, Crashed={report.get("crashed")}'
         )
+
+    # ==================== [NOWE: AUTOMATYCZNE STAWIANIE DRONA W GAZEBO BEZ RESETU /CLOCK] ====================
+    def _discover_gazebo_set_pose(self):
+        if self._gz_cli and self._set_pose_service:
+            return self._gz_cli, self._set_pose_service
+
+        cli = shutil.which('gz') or shutil.which('ign')
+        if not cli:
+            raise RuntimeError('Nie znaleziono narzędzia `gz` ani `ign` w PATH.')
+
+        proc = subprocess.run([cli, 'service', '-l'], capture_output=True, text=True, timeout=5)
+        for line in proc.stdout.splitlines():
+            s = line.strip()
+            if s.startswith('/world/') and s.endswith('/set_pose'):
+                self._gz_cli = cli
+                self._set_pose_service = s
+                return cli, s
+
+        raise RuntimeError('Nie znaleziono serwisu /world/<nazwa>/set_pose w uruchomionym Gazebo.')
+
+    def _call_set_pose(self, cli: str, service: str, entity_name: str, z: float = 0.12) -> bool:
+        msg_prefix = 'gz.msgs' if cli.endswith('gz') else 'ignition.msgs'
+        req = (
+            f'name: "{entity_name}", '
+            f'position: {{x: 0.0, y: 0.0, z: {z}}}, '
+            f'orientation: {{x: 0.0, y: 0.0, z: 0.0, w: 1.0}}'
+        )
+        cmd = [
+            cli, 'service', '-s', service,
+            '--reqtype', f'{msg_prefix}.Pose',
+            '--reptype', f'{msg_prefix}.Boolean',
+            '--timeout', '3000',
+            '--req', req,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+        return proc.returncode == 0 and 'true' in proc.stdout.lower()
+
+    def recover_drone_in_gazebo(self) -> dict:
+        """
+        Stawia wywróconego drona z powrotem na koła/płozy w (0, 0, 0.12) BEZ resetowania /clock.
+        """
+        self.get_logger().info('AUTO-RECOVERY: wyłączanie silników i stawianie drona do pionu...')
+        self.publish_traj_cmd({'cmd': 'stop'})
+        try:
+            self.set_parameters_sync({'reset_state': True})
+        except Exception as e:
+            self.get_logger().warn(f'AUTO-RECOVERY reset_state warn: {e}')
+
+        # Czas na wygaszenie wirników i opadnięcie na ziemię
+        time.sleep(1.2)
+
+        cli, service = self._discover_gazebo_set_pose()
+        candidates = [self._gz_entity_name] if self._gz_entity_name else ['X3', 'x3', 'X3/base_link']
+
+        chosen = None
+        for name in candidates:
+            if name and self._call_set_pose(cli, service, name, z=0.15):
+                chosen = name
+                self._gz_entity_name = name
+                break
+
+        if not chosen:
+            return {
+                'status': 'failed',
+                'error': f'Serwis {service} odrzucił nazwy encji: {candidates}',
+            }
+
+        # Drugie postawienie po 0.4s wygasza ewentualny resztkowy ruch obrotowy po teleportacji
+        time.sleep(0.4)
+        self._call_set_pose(cli, service, chosen, z=0.10)
+        time.sleep(0.5)
+
+        try:
+            self.set_parameters_sync({'reset_state': True})
+        except Exception:
+            pass
+
+        self.get_logger().info(f'AUTO-RECOVERY zakończone sukcesem (serwis={service}, encja={chosen}).')
+        return {'status': 'ok', 'service': service, 'entity': chosen}
+    # =========================================================================================================
 
     def publish_traj_cmd(self, payload: dict):
         msg = String()
@@ -294,6 +417,12 @@ class HttpServerHandler(http.server.BaseHTTPRequestHandler):
                 self.ros_node.publish_traj_cmd({'cmd': 'stop'})
                 self.ros_node.set_parameters_sync({'reset_state': True})
                 self._send_json(200, {'status': 'stopped'})
+            # ==================== [NOWE: ENDPOINT AUTO-RECOVERY] ====================
+            elif self.path == '/recover':
+                resp = self.ros_node.recover_drone_in_gazebo()
+                code = 200 if resp.get('status') == 'ok' else 500
+                self._send_json(code, resp)
+            # ========================================================================
             else:
                 self._send_json(404, {'error': f'Nieznany endpoint: {self.path}'})
         except Exception as e:
